@@ -9,6 +9,49 @@
 
 ---
 
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Client["Admin / Operator Browser & CLI"]
+        UI["Embedded Web Dashboard<br/>(HTML + Alpine.js)"]
+        CLI["WinPM CLI<br/>(install / run / migrate-pm2)"]
+    end
+
+    subgraph WinPM["WinPM Service (Windows Session 0 - LocalSystem)"]
+        API["Axum HTTP & WebSocket Server<br/>(Default Port: 9876 | JWT + RBAC)"]
+        Migrator["PM2 Auto-Migration Engine<br/>(dump.pm2 Scanner & Runtime Matcher)"]
+        LogMgr["Daily Log Writer & Retention Worker<br/>(Midnight Rollover | Default: 10 Days)"]
+        PM["Process Supervisor & Crash Recovery"]
+    end
+
+    subgraph Storage["Persistent State (C:\ProgramData\WinPM)"]
+        DB[("SQLite (winpm.db)<br/>Processes, Runtimes, Settings, Users, Audit")]
+        Logs[("Daily Logs<br/>&lt;name&gt;-YYYY-MM-DD.log")]
+    end
+
+    subgraph Jobs["Windows Kernel Job Objects (KILL_ON_JOB_CLOSE)"]
+        J1["Job Object #1<br/>lis_backend (Node 16)"]
+        J2["Job Object #2<br/>lis_online_backend (Node 16)"]
+        J3["Job Object #3..N<br/>Microservices (Node 22 / Python)"]
+    end
+
+    LegacyPM2[("Legacy PM2 Homes<br/>%PM2_HOME% / .pm2 / dump.pm2")]
+
+    UI <-->|"REST API & Live WS Log Stream"| API
+    CLI -->|"Local API / Direct SQLite"| API
+    API <--> DB
+    API --> Migrator
+    API --> PM
+    Migrator -.->|"Auto-Discover & Import"| LegacyPM2
+    PM -->|"Spawn & Isolate"| J1 & J2 & J3
+    J1 & J2 & J3 -->|"stdout / stderr"| LogMgr
+    LogMgr --> Logs
+    LogMgr -.->|"Real-Time Broadcast"| API
+```
+
+---
+
 ## 1. Overview & Key Features
 
 * **Centralized Session 0 Windows Service:** Runs headless at OS boot (`AutoStart`) under `NT AUTHORITY\LocalSystem`, ensuring business services stay online across RDP disconnects, user logoffs, and account switches.
@@ -137,7 +180,7 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
 
 | Category | Method | Endpoint | Min Role | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **Auth** | `POST` | `/api/login` | Public | Authenticates username & password; returns a signed `24h` JWT. |
+| **Auth** | `POST` | `/api/login` | Public | Authenticates username & password; returns a signed 24h JWT. |
 | **Auth** | `GET` | `/api/me` | Viewer | Returns the authenticated user's `id`, `username`, `role`, and `expires_at`. |
 | **Settings** | `GET` | `/api/settings` | Viewer | Retrieves global configuration (`log_retention_days`, default `10`). |
 | **Settings** | `PUT` | `/api/settings` | Admin | Updates `log_retention_days` (`1–365`) and immediately prunes expired daily logs. |
@@ -153,15 +196,15 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
 | **Logs** | `GET` | `/api/processes/:id/logs/history` | Viewer | Reads historical log lines (`?lines=500` continuous cross-midnight backfill, or `?date=YYYY-MM-DD`). |
 | **Logs** | `GET` | `/api/processes/:id/logs/download` | Viewer | Downloads the raw daily `.log` file (`?date=YYYY-MM-DD`, defaults to today). |
 | **Logs** | `GET (WS)` | `/api/processes/:id/logs/stream` | Viewer | Live WebSocket stream emitting JSON `LogEvent` frames across midnight rollovers. |
-| **Runtimes** | `GET` / `POST` | `/api/runtimes` | Viewer / Operator | Lists or registers named runtime aliases (`node-20.11`, `python-3.12`, etc.). |
+| **Runtimes** | `GET / POST` | `/api/runtimes` | Viewer / Operator | Lists or registers named runtime aliases (`node-20.11`, `python-3.12`, etc.). |
 | **Runtimes** | `DELETE` | `/api/runtimes/:id` | Operator | Deletes a registered runtime alias. |
 | **Runtimes** | `POST` | `/api/runtimes/scan-nvm` | Operator | Scans host NVM directories (`base_path` optional) and registers discovered `node.exe` binaries. |
 | **Ecosystem** | `GET` | `/api/ecosystem/export` | Viewer | Exports all processes and retention settings as WinPM / PM2-compatible JSON. |
 | **Ecosystem** | `POST` | `/api/ecosystem/import` | Operator | Imports WinPM export JSON or PM2 `ecosystem.config.json` (`apps`). |
 | **PM2 Migrate** | `GET` | `/api/migrate/pm2/scan` | Operator | Scans standard & `?custom_pm2_homes=...` directories, parses `dump.pm2`, filters env vars, and previews runtime matches. |
 | **PM2 Migrate** | `POST` | `/api/migrate/pm2` | Operator | Executes PM2 migration (`custom_pm2_homes`, `selected_names`, `conflict_strategy`, `start_immediately`, `stop_old_pm2`). |
-| **Users** | `GET` / `POST` | `/api/users` | Admin | Lists team accounts or creates a new user with `Admin`, `Operator`, or `Viewer` role. |
-| **Users** | `PUT` / `DELETE` | `/api/users/:id` | Admin | Updates user role/password or deletes a user (prevents deleting or demoting the last `Admin`). |
+| **Users** | `GET / POST` | `/api/users` | Admin | Lists team accounts or creates a new user with `Admin`, `Operator`, or `Viewer` role. |
+| **Users** | `PUT / DELETE` | `/api/users/:id` | Admin | Updates user role/password or deletes a user (prevents deleting or demoting the last Admin). |
 | **Audit** | `GET` | `/api/audit-logs` | Viewer | Queries immutable audit records (`?limit=100&offset=0&process=<name>`). |
 
 ---
@@ -170,14 +213,12 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
 
 1. **Change Default Administrator Credentials Immediately:**
    * On initial database creation, WinPM seeds a default Admin user (`admin` / `admin123`). Log into the Web Dashboard immediately after installation, open the **Users** tab, reset the `admin` password to a strong unique passphrase, and create separate least-privilege `Operator` and `Viewer` accounts for team members.
-
 2. **Restrict Filesystem ACLs on `C:\ProgramData\WinPM`:**
    * `C:\ProgramData\WinPM` stores `winpm.db` (containing environment variables, secrets, and Argon2 password hashes), `jwt.secret`, and application logs. Lock down directory permissions so only `SYSTEM` and `Administrators` can read or modify its contents:
      ```powershell
      icacls "C:\ProgramData\WinPM" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
      ```
-
-3. **Configure Windows Defender Firewall Rules (Port 9876):**
+3. **Configure Windows Defender Firewall Rules (Port `9876`):**
    * By default, WinPM binds to `0.0.0.0:9876`. Restrict inbound access to your internal management subnet or VPN interface rather than exposing the dashboard to untrusted networks:
      ```powershell
      # Allow inbound TCP 9876 only from your trusted LAN/management subnet
@@ -189,6 +230,5 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
        -RemoteAddress 10.0.0.0/8,192.168.0.0/16 `
        -Action Allow
      ```
-
 4. **TLS / HTTPS Termination for Remote Access:**
    * When accessing WinPM over non-loopback networks, place a local TLS reverse proxy (such as IIS ARR, Caddy, or Nginx on `127.0.0.1`) in front of `http://127.0.0.1:9876` with WebSocket upgrade forwarding enabled (`Upgrade` / `Connection`) so JWT bearer tokens and live log streams are encrypted in transit.
