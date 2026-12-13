@@ -25,9 +25,7 @@ Unlike user-session process managers that terminate when a developer logs off RD
 - **Immutable Audit Logging:** Automatically records all logins, process lifecycle mutations, runtime registrations, ecosystem imports, and user management actions in SQLite (`audit_logs`).
 - **PM2 & WinPM Ecosystem JSON Import/Export:** Export your entire process fleet to JSON or import existing WinPM backups and standard PM2 `ecosystem.config.json` files (`apps`, `script`, `args`, `cwd`, `interpreter`, `env`).
 
----
-
-## 2. System Architecture
+### System Architecture Diagram
 
 ```mermaid
 flowchart TB
