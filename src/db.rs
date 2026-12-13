@@ -15,6 +15,8 @@ use thiserror::Error;
 
 pub const DEFAULT_DB_DIR: &str = r"C:\ProgramData\WinPM";
 pub const DEFAULT_DB_PATH: &str = r"C:\ProgramData\WinPM\winpm.db";
+pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 10;
+const SETTING_LOG_RETENTION_DAYS: &str = "log_retention_days";
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -35,6 +37,9 @@ pub enum DbError {
 
     #[error("Invalid role: {0}")]
     InvalidRole(String),
+
+    #[error("Validation error: {0}")]
+    Validation(String),
 
     #[error("Entity not found: {0}")]
     NotFound(String),
@@ -88,6 +93,19 @@ impl FromStr for Role {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub log_retention_days: i64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessConfig {
     pub id: i64,
     pub name: String,
@@ -101,6 +119,7 @@ pub struct ProcessConfig {
     pub restart_delay_ms: i64,
     pub max_restarts: i64,
     pub log_timestamps: bool,
+    pub log_retention_days: Option<i64>,
     pub created_at: String,
 }
 
@@ -124,6 +143,8 @@ pub struct NewProcessConfig {
     pub max_restarts: i64,
     #[serde(default = "default_true")]
     pub log_timestamps: bool,
+    #[serde(default)]
+    pub log_retention_days: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -185,7 +206,7 @@ impl Database {
         Self::init(DEFAULT_DB_PATH)
     }
 
-    /// Opens or creates the SQLite database at a custom path (useful for testing or custom installs)
+    /// Opens or creates the SQLite database at a custom path
     pub fn init<P: AsRef<Path>>(path: P) -> DbResult<Self> {
         let db_path = path.as_ref().to_path_buf();
 
@@ -240,19 +261,25 @@ impl Database {
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS processes (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                name             TEXT NOT NULL UNIQUE,
-                interpreter      TEXT,
-                script           TEXT NOT NULL,
-                args             TEXT NOT NULL DEFAULT '[]',
-                working_dir      TEXT NOT NULL,
-                env_vars         TEXT NOT NULL DEFAULT '{}',
-                auto_start       INTEGER NOT NULL DEFAULT 1,
-                auto_restart     INTEGER NOT NULL DEFAULT 1,
-                restart_delay_ms INTEGER NOT NULL DEFAULT 2000,
-                max_restarts     INTEGER NOT NULL DEFAULT 10,
-                log_timestamps   INTEGER NOT NULL DEFAULT 1,
-                created_at       TEXT NOT NULL
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                name               TEXT NOT NULL UNIQUE,
+                interpreter        TEXT,
+                script             TEXT NOT NULL,
+                args               TEXT NOT NULL DEFAULT '[]',
+                working_dir        TEXT NOT NULL,
+                env_vars           TEXT NOT NULL DEFAULT '{}',
+                auto_start         INTEGER NOT NULL DEFAULT 1,
+                auto_restart       INTEGER NOT NULL DEFAULT 1,
+                restart_delay_ms   INTEGER NOT NULL DEFAULT 2000,
+                max_restarts       INTEGER NOT NULL DEFAULT 10,
+                log_timestamps     INTEGER NOT NULL DEFAULT 1,
+                log_retention_days INTEGER,
+                created_at         TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS runtimes (
@@ -280,6 +307,31 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_processes_name ON processes(name);",
+        )?;
+
+        // Idempotent migration for existing `winpm.db` files created before `log_retention_days`
+        let has_retention_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(processes)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c.eq_ignore_ascii_case("log_retention_days"))
+        };
+
+        if !has_retention_col {
+            conn.execute(
+                "ALTER TABLE processes ADD COLUMN log_retention_days INTEGER",
+                [],
+            )?;
+        }
+
+        // Seed default global retention setting (10 days) if not already present
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![
+                SETTING_LOG_RETENTION_DAYS,
+                DEFAULT_LOG_RETENTION_DAYS.to_string()
+            ],
         )?;
 
         Ok(())
@@ -336,6 +388,53 @@ impl Database {
     }
 
     // ========================================================================
+    // CRUD: Global Settings
+    // ========================================================================
+
+    pub async fn get_settings(&self) -> DbResult<AppSettings> {
+        self.execute_blocking(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![SETTING_LOG_RETENTION_DAYS],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let days = raw
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|d| (1..=365).contains(d))
+                .unwrap_or(DEFAULT_LOG_RETENTION_DAYS);
+
+            Ok(AppSettings {
+                log_retention_days: days,
+            })
+        })
+        .await
+    }
+
+    pub async fn update_log_retention_days(&self, days: i64) -> DbResult<AppSettings> {
+        if !(1..=365).contains(&days) {
+            return Err(DbError::Validation(
+                "log_retention_days must be between 1 and 365".to_string(),
+            ));
+        }
+
+        self.execute_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTING_LOG_RETENTION_DAYS, days.to_string()],
+            )?;
+
+            Ok(AppSettings {
+                log_retention_days: days,
+            })
+        })
+        .await
+    }
+
+    // ========================================================================
     // CRUD: Processes
     // ========================================================================
 
@@ -343,7 +442,6 @@ impl Database {
         let args_raw: String = row.get("args")?;
         let env_raw: String = row.get("env_vars")?;
 
-        // Fallback gracefully if args was stored as a raw string or JSON array
         let args: Vec<String> = serde_json::from_str(&args_raw).unwrap_or_else(|_| {
             if args_raw.trim().is_empty() {
                 Vec::new()
@@ -368,11 +466,20 @@ impl Database {
             restart_delay_ms: row.get("restart_delay_ms")?,
             max_restarts: row.get("max_restarts")?,
             log_timestamps: row.get::<_, i64>("log_timestamps")? != 0,
+            log_retention_days: row.get("log_retention_days")?,
             created_at: row.get("created_at")?,
         })
     }
 
     pub async fn create_process(&self, input: NewProcessConfig) -> DbResult<ProcessConfig> {
+        if let Some(days) = input.log_retention_days {
+            if !(1..=365).contains(&days) {
+                return Err(DbError::Validation(
+                    "log_retention_days override must be between 1 and 365".to_string(),
+                ));
+            }
+        }
+
         self.execute_blocking(move |conn| {
             let args_json = serde_json::to_string(&input.args)?;
             let env_json = serde_json::to_string(&input.env_vars)?;
@@ -382,8 +489,8 @@ impl Database {
                 "INSERT INTO processes (
                     name, interpreter, script, args, working_dir, env_vars,
                     auto_start, auto_restart, restart_delay_ms, max_restarts,
-                    log_timestamps, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    log_timestamps, log_retention_days, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     input.name,
                     input.interpreter,
@@ -396,6 +503,7 @@ impl Database {
                     input.restart_delay_ms,
                     input.max_restarts,
                     i64::from(input.log_timestamps),
+                    input.log_retention_days,
                     now,
                 ],
             )?;
@@ -468,6 +576,14 @@ impl Database {
         id: i64,
         input: NewProcessConfig,
     ) -> DbResult<ProcessConfig> {
+        if let Some(days) = input.log_retention_days {
+            if !(1..=365).contains(&days) {
+                return Err(DbError::Validation(
+                    "log_retention_days override must be between 1 and 365".to_string(),
+                ));
+            }
+        }
+
         self.execute_blocking(move |conn| {
             let args_json = serde_json::to_string(&input.args)?;
             let env_json = serde_json::to_string(&input.env_vars)?;
@@ -484,8 +600,9 @@ impl Database {
                     auto_restart = ?8,
                     restart_delay_ms = ?9,
                     max_restarts = ?10,
-                    log_timestamps = ?11
-                 WHERE id = ?12",
+                    log_timestamps = ?11,
+                    log_retention_days = ?12
+                 WHERE id = ?13",
                 params![
                     input.name,
                     input.interpreter,
@@ -498,6 +615,7 @@ impl Database {
                     input.restart_delay_ms,
                     input.max_restarts,
                     i64::from(input.log_timestamps),
+                    input.log_retention_days,
                     id,
                 ],
             )?;
@@ -722,7 +840,6 @@ impl Database {
         .await
     }
 
-    /// Authenticates credentials and returns the `User` if valid.
     pub async fn verify_user_credentials(
         &self,
         username: String,

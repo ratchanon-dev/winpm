@@ -7,7 +7,7 @@ use axum::{
     async_trait,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        FromRequestParts, Path as AxumPath, Query, State,
+        FromRequestParts, Path as AxumPath, Query, RawQuery, State,
     },
     http::{header, request::Parts, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -25,9 +25,13 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::db::{
-    AuditLog, Database, DbError, NewProcessConfig, NewRuntime, Role, Runtime, User,
+    AppSettings, AuditLog, Database, DbError, NewProcessConfig, NewRuntime, Role, Runtime, User,
 };
-use crate::process::{ProcessManager, ProcessSnapshot};
+use crate::migrate::{
+    execute_pm2_migration, scan_pm2, ConflictStrategy, Pm2MigrateParams, Pm2MigrateResponse,
+    Pm2ScanResponse,
+};
+use crate::process::{LogHistoryResult, ProcessLogDates, ProcessManager, ProcessSnapshot};
 
 const JWT_SECRET_PATH: &str = r"C:\ProgramData\WinPM\jwt.secret";
 
@@ -57,9 +61,6 @@ impl AppState {
     }
 }
 
-/// Loads a persistent 256-bit random JWT secret from `C:\ProgramData\WinPM\jwt.secret`
-/// (or environment variable `WINPM_JWT_SECRET`), generating one if absent so active
-/// browser tokens survive service restarts.
 fn load_or_create_jwt_secret() -> Vec<u8> {
     if let Ok(env_secret) = std::env::var("WINPM_JWT_SECRET") {
         if !env_secret.trim().is_empty() {
@@ -154,6 +155,7 @@ impl From<DbError> for ApiError {
         match err {
             DbError::NotFound(msg) => Self::not_found(msg),
             DbError::InvalidRole(msg) => Self::bad_request(format!("Invalid role: {msg}")),
+            DbError::Validation(msg) => Self::bad_request(msg),
             DbError::Sqlite(ref sql_err) => {
                 let text = sql_err.to_string();
                 if text.contains("UNIQUE constraint failed") {
@@ -172,6 +174,11 @@ impl From<anyhow::Error> for ApiError {
         let msg = err.to_string();
         if msg.contains("not found") {
             Self::not_found(msg)
+        } else if msg.contains("Invalid date")
+            || msg.contains("between 1 and 365")
+            || msg.contains("Invalid conflict_strategy")
+        {
+            Self::bad_request(msg)
         } else {
             Self::internal(msg)
         }
@@ -179,6 +186,17 @@ impl From<anyhow::Error> for ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+fn validate_retention_override(days: Option<i64>) -> ApiResult<()> {
+    if let Some(d) = days {
+        if !(1..=365).contains(&d) {
+            return Err(ApiError::bad_request(
+                "log_retention_days must be an integer between 1 and 365",
+            ));
+        }
+    }
+    Ok(())
+}
 
 // ============================================================================
 // JWT Claims & Role Extractors / Middleware
@@ -219,7 +237,7 @@ struct TokenQuery {
 }
 
 /// Extractor verifying JWT from `Authorization: Bearer <token>` OR `?token=<jwt>`
-/// (the query parameter fallback enables browser `WebSocket` connections).
+/// (the query parameter fallback enables browser `WebSocket` and direct log file downloads).
 #[derive(Debug, Clone)]
 pub struct AuthUser(pub Claims);
 
@@ -272,6 +290,11 @@ pub fn build_router(state: AppState) -> Router {
         // Auth
         .route("/login", post(login_handler))
         .route("/me", get(me_handler))
+        // Global Settings (Log Retention)
+        .route(
+            "/settings",
+            get(get_settings_handler).put(update_settings_handler),
+        )
         // Processes
         .route(
             "/processes",
@@ -286,9 +309,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/processes/:id/start", post(start_process_handler))
         .route("/processes/:id/stop", post(stop_process_handler))
         .route("/processes/:id/restart", post(restart_process_handler))
+        .route("/processes/:id/logs/dates", get(process_logs_dates_handler))
         .route(
             "/processes/:id/logs/history",
             get(process_logs_history_handler),
+        )
+        .route(
+            "/processes/:id/logs/download",
+            get(process_logs_download_handler),
         )
         .route(
             "/processes/:id/logs/stream",
@@ -304,6 +332,9 @@ pub fn build_router(state: AppState) -> Router {
         // Ecosystem Import / Export
         .route("/ecosystem/export", get(export_ecosystem_handler))
         .route("/ecosystem/import", post(import_ecosystem_handler))
+        // One-Click PM2 Auto-Migration
+        .route("/migrate/pm2/scan", get(scan_pm2_handler))
+        .route("/migrate/pm2", post(migrate_pm2_handler))
         // Users (Admin only)
         .route("/users", get(list_users_handler).post(create_user_handler))
         .route(
@@ -343,7 +374,6 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
             .into_response();
     }
 
-    // SPA fallback to `index.html` for non-API routes
     if !requested.starts_with("api/") {
         if let Some(index) = EmbeddedAssets::get("index.html") {
             return (
@@ -359,7 +389,7 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
 }
 
 // ============================================================================
-// 1. Auth Endpoints
+// 1. Auth & Global Settings Endpoints
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
@@ -437,8 +467,60 @@ async fn me_handler(AuthUser(claims): AuthUser) -> ApiResult<Json<Value>> {
     })))
 }
 
+async fn get_settings_handler(
+    State(state): State<AppState>,
+    AuthUser(_claims): AuthUser,
+) -> ApiResult<Json<AppSettings>> {
+    let settings = state.db.get_settings().await?;
+    Ok(Json(settings))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub log_retention_days: i64,
+}
+
+async fn update_settings_handler(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> ApiResult<Json<Value>> {
+    claims.require_admin()?;
+
+    if !(1..=365).contains(&req.log_retention_days) {
+        return Err(ApiError::bad_request(
+            "log_retention_days must be an integer between 1 and 365",
+        ));
+    }
+
+    let updated = state
+        .db
+        .update_log_retention_days(req.log_retention_days)
+        .await?;
+
+    let pruned_files = state.pm.cleanup_expired_logs().await.unwrap_or(0);
+
+    let _ = state
+        .db
+        .record_audit_log(
+            &claims.sub,
+            "SETTINGS_UPDATE",
+            None,
+            Some(format!(
+                "Updated global log_retention_days to {} (pruned {} expired log files)",
+                updated.log_retention_days, pruned_files
+            )),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "log_retention_days": updated.log_retention_days,
+        "pruned_files": pruned_files
+    })))
+}
+
 // ============================================================================
-// 2. Process Endpoints
+// 2. Process & Daily Log Endpoints
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
@@ -478,10 +560,12 @@ async fn create_process_handler(
             "Process 'name' and 'script' must not be empty",
         ));
     }
+    validate_retention_override(payload.config.log_retention_days)?;
 
     let start_immediately = payload.start_now.unwrap_or(payload.config.auto_start);
     let proc_name = payload.config.name.clone();
     let script = payload.config.script.clone();
+    let retention = payload.config.log_retention_days;
 
     let snapshot = state
         .pm
@@ -496,8 +580,8 @@ async fn create_process_handler(
             "PROCESS_CREATE",
             Some(proc_name),
             Some(format!(
-                "Created process (script='{}', started={})",
-                script, start_immediately
+                "Created process (script='{}', started={}, log_retention_days={:?})",
+                script, start_immediately, retention
             )),
         )
         .await;
@@ -518,7 +602,9 @@ async fn update_process_handler(
             "Process 'name' and 'script' must not be empty",
         ));
     }
+    validate_retention_override(config.log_retention_days)?;
 
+    let retention = config.log_retention_days;
     let snapshot = state
         .pm
         .update_process(id, config)
@@ -531,7 +617,9 @@ async fn update_process_handler(
             &claims.sub,
             "PROCESS_UPDATE",
             Some(snapshot.name.clone()),
-            Some(format!("Updated process configuration (ID {id})")),
+            Some(format!(
+                "Updated process configuration (ID {id}, log_retention_days={retention:?})"
+            )),
         )
         .await;
 
@@ -627,9 +715,19 @@ async fn restart_process_handler(
     Ok(Json(snap))
 }
 
+async fn process_logs_dates_handler(
+    State(state): State<AppState>,
+    AuthUser(_claims): AuthUser,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<ProcessLogDates>> {
+    let result = state.pm.list_log_dates(id).await?;
+    Ok(Json(result))
+}
+
 #[derive(Debug, Deserialize)]
 struct LogHistoryQuery {
     lines: Option<usize>,
+    date: Option<String>,
 }
 
 async fn process_logs_history_handler(
@@ -637,17 +735,47 @@ async fn process_logs_history_handler(
     AuthUser(_claims): AuthUser,
     AxumPath(id): AxumPath<i64>,
     Query(query): Query<LogHistoryQuery>,
-) -> ApiResult<Json<Value>> {
-    let max_lines = query.lines.unwrap_or(500).clamp(1, 5000);
-    let snap = state.pm.get_snapshot(id).await?;
-    let lines = state.pm.read_recent_logs(id, max_lines).await?;
+) -> ApiResult<Json<LogHistoryResult>> {
+    let default_lines = if query.date.as_deref().unwrap_or("").trim().is_empty() {
+        500
+    } else {
+        5000
+    };
+    let max_lines = query.lines.unwrap_or(default_lines).clamp(1, 20_000);
+    let history = state
+        .pm
+        .read_logs_history(id, max_lines, query.date)
+        .await?;
 
-    Ok(Json(json!({
-        "process_id": id,
-        "process_name": snap.name,
-        "count": lines.len(),
-        "lines": lines
-    })))
+    Ok(Json(history))
+}
+
+#[derive(Debug, Deserialize)]
+struct LogDownloadQuery {
+    date: Option<String>,
+}
+
+async fn process_logs_download_handler(
+    State(state): State<AppState>,
+    AuthUser(_claims): AuthUser,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<LogDownloadQuery>,
+) -> ApiResult<Response> {
+    let (filename, bytes) = state.pm.read_daily_log_bytes(id, query.date).await?;
+    let disposition = format!("attachment; filename=\"{filename}\"");
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn process_logs_stream_handler(
@@ -708,6 +836,8 @@ fn map_pm_error(err: anyhow::Error) -> ApiError {
         ApiError::conflict(format!("A process with that name already exists: {text}"))
     } else if text.contains("not found") {
         ApiError::not_found(text)
+    } else if text.contains("between 1 and 365") {
+        ApiError::bad_request(text)
     } else {
         ApiError::internal(text)
     }
@@ -751,7 +881,10 @@ async fn create_runtime_handler(
             &claims.sub,
             "RUNTIME_CREATE",
             None,
-            Some(format!("Registered runtime '{}' -> '{}'", created.name, created.path)),
+            Some(format!(
+                "Registered runtime '{}' -> '{}'",
+                created.name, created.path
+            )),
         )
         .await;
 
@@ -779,7 +912,10 @@ async fn delete_runtime_handler(
             &claims.sub,
             "RUNTIME_DELETE",
             None,
-            Some(format!("Removed runtime '{}' ({})", existing.name, existing.path)),
+            Some(format!(
+                "Removed runtime '{}' ({})",
+                existing.name, existing.path
+            )),
         )
         .await;
 
@@ -837,7 +973,6 @@ async fn scan_nvm_handler(
             continue;
         }
 
-        // Disambiguate duplicate version names across multiple Windows user profiles
         let mut candidate_name = base_name.clone();
         let mut suffix = 2;
         while existing_names.contains(&candidate_name.to_ascii_lowercase()) {
@@ -894,15 +1029,12 @@ async fn scan_nvm_handler(
     }))
 }
 
-/// Scans `base_path` (if provided) or defaults to `C:\Users\*\AppData\Local\nvm`,
-/// `C:\Users\*\AppData\Roaming\nvm`, `C:\nvm4w\nodejs`, and `%NVM_HOME%` for `node.exe`.
 fn discover_nvm_node_binaries(custom_base: Option<String>) -> (Vec<String>, Vec<(String, PathBuf)>) {
     let mut candidate_roots: Vec<PathBuf> = Vec::new();
 
     if let Some(custom) = custom_base {
         candidate_roots.push(PathBuf::from(custom));
     } else {
-        // 1. C:\Users\*\AppData\Local\nvm (and Roaming\nvm for nvm-windows standard setups)
         let users_dir = Path::new(r"C:\Users");
         if let Ok(entries) = fs::read_dir(users_dir) {
             for entry in entries.flatten() {
@@ -920,13 +1052,11 @@ fn discover_nvm_node_binaries(custom_base: Option<String>) -> (Vec<String>, Vec<
             }
         }
 
-        // 2. C:\nvm4w\nodejs
         let nvm4w = PathBuf::from(r"C:\nvm4w\nodejs");
         if nvm4w.exists() {
             candidate_roots.push(nvm4w);
         }
 
-        // 3. Optional %NVM_HOME% environment variable if present on host
         if let Ok(nvm_home) = std::env::var("NVM_HOME") {
             let p = PathBuf::from(nvm_home);
             if p.exists() && !candidate_roots.contains(&p) {
@@ -944,14 +1074,12 @@ fn discover_nvm_node_binaries(custom_base: Option<String>) -> (Vec<String>, Vec<
         }
         scanned_roots.push(root.to_string_lossy().to_string());
 
-        // Check direct `<root>\node.exe` (e.g., `C:\nvm4w\nodejs\node.exe` active symlink)
         let direct_node = root.join("node.exe");
         if direct_node.is_file() {
             let label = infer_node_runtime_name(&root, "nvm4w-active");
             discovered.push((label, direct_node));
         }
 
-        // Check version subdirectories `<root>\v20.11.1\node.exe`
         if let Ok(children) = fs::read_dir(&root) {
             for child in children.flatten() {
                 let dir_path = child.path();
@@ -976,7 +1104,12 @@ fn discover_nvm_node_binaries(custom_base: Option<String>) -> (Vec<String>, Vec<
 fn infer_node_runtime_name(dir: &Path, fallback: &str) -> String {
     if let Some(folder) = dir.file_name().map(|s| s.to_string_lossy().to_string()) {
         let trimmed = folder.trim_start_matches('v');
-        if trimmed.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        if trimmed
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+        {
             return format!("node-{trimmed}");
         }
     }
@@ -991,6 +1124,7 @@ fn infer_node_runtime_name(dir: &Path, fallback: &str) -> String {
 pub struct EcosystemExport {
     pub version: &'static str,
     pub exported_at: String,
+    pub log_retention_days: i64,
     pub apps: Vec<EcosystemAppExport>,
 }
 
@@ -999,12 +1133,10 @@ pub struct EcosystemAppExport {
     pub name: String,
     pub script: String,
     pub args: Vec<String>,
-    /// Included for PM2 compatibility (`cwd`) alongside `working_dir`
     pub cwd: String,
     pub working_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<String>,
-    /// Included for PM2 compatibility (`env`) alongside `env_vars`
     pub env: HashMap<String, String>,
     pub env_vars: HashMap<String, String>,
     pub auto_start: bool,
@@ -1012,12 +1144,15 @@ pub struct EcosystemAppExport {
     pub restart_delay: i64,
     pub max_restarts: i64,
     pub log_timestamps: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_retention_days: Option<i64>,
 }
 
 async fn export_ecosystem_handler(
     State(state): State<AppState>,
     AuthUser(_claims): AuthUser,
 ) -> ApiResult<Json<EcosystemExport>> {
+    let settings = state.db.get_settings().await?;
     let processes = state.db.list_processes().await?;
     let apps = processes
         .into_iter()
@@ -1035,17 +1170,18 @@ async fn export_ecosystem_handler(
             restart_delay: p.restart_delay_ms,
             max_restarts: p.max_restarts,
             log_timestamps: p.log_timestamps,
+            log_retention_days: p.log_retention_days,
         })
         .collect();
 
     Ok(Json(EcosystemExport {
-        version: "1.0",
+        version: "1.1",
         exported_at: Utc::now().to_rfc3339(),
+        log_retention_days: settings.log_retention_days,
         apps,
     }))
 }
 
-/// Flexible arguments parser accepting `"--port 3000"` OR `["--port", "3000"]`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum FlexibleArgs {
@@ -1074,18 +1210,15 @@ impl FlexibleArgs {
     }
 }
 
-/// Flexible representation supporting both WinPM exports and standard PM2 `ecosystem.config.json`.
 #[derive(Debug, Deserialize)]
 struct FlexibleAppEntry {
     name: String,
     script: String,
     #[serde(default)]
     args: FlexibleArgs,
-    /// PM2 uses `cwd`, WinPM uses `working_dir`
     cwd: Option<String>,
     working_dir: Option<String>,
     interpreter: Option<String>,
-    /// PM2 uses `env` (values can be strings, numbers, or booleans)
     #[serde(default)]
     env: HashMap<String, Value>,
     #[serde(default)]
@@ -1098,6 +1231,7 @@ struct FlexibleAppEntry {
     max_restarts: Option<i64>,
     log_timestamps: Option<bool>,
     time: Option<bool>,
+    log_retention_days: Option<i64>,
 }
 
 impl FlexibleAppEntry {
@@ -1108,7 +1242,6 @@ impl FlexibleAppEntry {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| r"C:\".to_string());
 
-        // Normalize PM2 `"none"` interpreter sentinel to `None`
         let interpreter = self.interpreter.and_then(|interp| {
             let trimmed = interp.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -1128,6 +1261,8 @@ impl FlexibleAppEntry {
             merged_env.insert(k, val_str);
         }
 
+        let log_retention_days = self.log_retention_days.filter(|d| (1..=365).contains(d));
+
         NewProcessConfig {
             name: self.name.trim().to_string(),
             interpreter,
@@ -1140,11 +1275,11 @@ impl FlexibleAppEntry {
             restart_delay_ms: self.restart_delay_ms.or(self.restart_delay).unwrap_or(2000),
             max_restarts: self.max_restarts.unwrap_or(10),
             log_timestamps: self.log_timestamps.or(self.time).unwrap_or(true),
+            log_retention_days,
         }
     }
 }
 
-/// Accepts `{ "apps": [...] }`, `{ "processes": [...] }`, `[...]`, or a single app JSON object.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum FlexibleEcosystemPayload {
@@ -1244,7 +1379,152 @@ async fn import_ecosystem_handler(
 }
 
 // ============================================================================
-// 5. User Management (Admin Only) & Audit Logs
+// 5. One-Click PM2 Auto-Migration Endpoints
+// ============================================================================
+
+/// Parses repeated `?custom_pm2_homes=D:\Path1&custom_pm2_homes=D:\Path2`,
+/// comma/semicolon-separated values, or `?pm2_home=...` from the raw query string.
+fn parse_custom_pm2_homes_from_raw_query(raw_query: Option<&str>) -> Vec<String> {
+    let Some(query) = raw_query else {
+        return Vec::new();
+    };
+
+    let mut homes = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => continue,
+        };
+        let key = percent_decode_query_component(k);
+        if key == "custom_pm2_homes"
+            || key == "custom_pm2_homes[]"
+            || key == "pm2_home"
+            || key == "pm2_homes"
+        {
+            let decoded_val = percent_decode_query_component(v);
+            // Split on `;` (Windows path separator) or `,`
+            for part in decoded_val.split([';', ',']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    homes.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    homes
+}
+
+fn percent_decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn scan_pm2_handler(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    RawQuery(raw_query): RawQuery,
+) -> ApiResult<Json<Pm2ScanResponse>> {
+    claims.require_operator()?;
+
+    let custom_homes = parse_custom_pm2_homes_from_raw_query(raw_query.as_deref());
+    let result = scan_pm2(&state.db, &custom_homes).await?;
+
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Pm2MigrateRequest {
+    #[serde(default)]
+    pub custom_pm2_homes: Vec<String>,
+    #[serde(default)]
+    pub selected_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub conflict_strategy: Option<String>,
+    #[serde(default = "default_start_immediately")]
+    pub start_immediately: bool,
+    #[serde(default)]
+    pub stop_old_pm2: bool,
+}
+
+fn default_start_immediately() -> bool {
+    true
+}
+
+impl Default for Pm2MigrateRequest {
+    fn default() -> Self {
+        Self {
+            custom_pm2_homes: Vec::new(),
+            selected_names: None,
+            conflict_strategy: None,
+            start_immediately: true,
+            stop_old_pm2: false,
+        }
+    }
+}
+
+async fn migrate_pm2_handler(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    payload: Option<Json<Pm2MigrateRequest>>,
+) -> ApiResult<Json<Pm2MigrateResponse>> {
+    claims.require_operator()?;
+
+    let req = payload.map(|Json(r)| r).unwrap_or_default();
+    let strategy = ConflictStrategy::from_str_flexible(req.conflict_strategy.as_deref())?;
+
+    let params = Pm2MigrateParams {
+        custom_pm2_homes: req.custom_pm2_homes,
+        selected_names: req.selected_names,
+        conflict_strategy: strategy,
+        start_immediately: req.start_immediately,
+        stop_old_pm2: req.stop_old_pm2,
+    };
+
+    let response =
+        execute_pm2_migration(&state.db, Some(&state.pm), &claims.sub, params).await?;
+
+    Ok(Json(response))
+}
+
+// ============================================================================
+// 6. User Management (Admin Only) & Audit Logs
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
@@ -1322,7 +1602,6 @@ async fn update_user_handler(
     let mut changes = Vec::new();
 
     if let Some(new_role) = req.role {
-        // Prevent locking out the last remaining Admin
         if target.role == Role::Admin && new_role != Role::Admin {
             let admin_count = state
                 .db
@@ -1422,7 +1701,9 @@ async fn delete_user_handler(
         )
         .await;
 
-    Ok(Json(json!({ "deleted": true, "id": id, "username": target.username })))
+    Ok(Json(
+        json!({ "deleted": true, "id": id, "username": target.username }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

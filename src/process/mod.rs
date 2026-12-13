@@ -9,22 +9,20 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Local, Utc};
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::sync::{broadcast, watch, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::db::{Database, NewProcessConfig, ProcessConfig};
+use crate::db::{Database, NewProcessConfig, ProcessConfig, DEFAULT_LOG_RETENTION_DAYS};
 use crate::process::job::JobObject;
 
 pub const DEFAULT_LOG_DIR: &str = r"C:\ProgramData\WinPM\logs";
-const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
-const MAX_LOG_BACKUPS: usize = 5;
 const BROADCAST_BUFFER_CAPACITY: usize = 1024;
 const MAX_BACKOFF_MS: u64 = 300_000; // Cap exponential backoff at 5 minutes
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -52,6 +50,7 @@ pub enum LogStream {
 pub struct LogEvent {
     pub process_id: i64,
     pub process_name: String,
+    pub active_filename: String,
     pub stream: LogStream,
     pub line: String,
 }
@@ -71,6 +70,8 @@ pub struct ProcessSnapshot {
     pub restart_delay_ms: i64,
     pub max_restarts: i64,
     pub log_timestamps: bool,
+    pub log_retention_days: Option<i64>,
+    pub active_log_file: String,
     pub status: ProcessStatus,
     pub pid: Option<u32>,
     pub started_at: Option<DateTime<Utc>>,
@@ -81,17 +82,41 @@ pub struct ProcessSnapshot {
     pub last_exit_code: Option<i32>,
 }
 
-// ============================================================================
-// Rotating File Logger (10 MB limit, 5 backups)
-// ============================================================================
-
-struct RotatingFileLogger {
-    base_path: PathBuf,
-    writer: Option<BufWriter<File>>,
-    current_size: u64,
+/// Response payload for `GET /api/processes/:id/logs/dates`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessLogDates {
+    pub process_id: i64,
+    pub process_name: String,
+    pub today: String,
+    pub active_filename: String,
+    pub dates: Vec<String>,
 }
 
-impl RotatingFileLogger {
+/// Response payload for `GET /api/processes/:id/logs/history`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogHistoryResult {
+    pub process_id: i64,
+    pub process_name: String,
+    pub today: String,
+    pub selected_date: Option<String>,
+    pub active_filename: String,
+    pub dates: Vec<String>,
+    pub count: usize,
+    pub lines: Vec<String>,
+}
+
+// ============================================================================
+// Daily Rotating File Logger (<process-name>-YYYY-MM-DD.log)
+// ============================================================================
+
+struct DailyRotatingFileLogger {
+    log_dir: PathBuf,
+    safe_name: String,
+    current_date: String,
+    writer: Option<BufWriter<File>>,
+}
+
+impl DailyRotatingFileLogger {
     fn new(log_dir: &Path, process_name: &str) -> Result<Self> {
         if !log_dir.exists() {
             fs::create_dir_all(log_dir)
@@ -99,87 +124,60 @@ impl RotatingFileLogger {
         }
 
         let safe_name = sanitize_filename(process_name);
-        let base_path = log_dir.join(format!("{safe_name}.log"));
-        let current_size = fs::metadata(&base_path).map(|m| m.len()).unwrap_or(0);
+        let current_date = current_local_date_str();
+        let file_path = daily_log_path(log_dir, &safe_name, &current_date);
 
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&base_path)
-            .with_context(|| format!("Failed to open log file {}", base_path.display()))?;
+            .open(&file_path)
+            .with_context(|| format!("Failed to open daily log file {}", file_path.display()))?;
 
         Ok(Self {
-            base_path,
+            log_dir: log_dir.to_path_buf(),
+            safe_name,
+            current_date,
             writer: Some(BufWriter::new(file)),
-            current_size,
         })
     }
 
-    fn write_line(&mut self, formatted_line: &str) -> Result<()> {
-        let line_bytes = formatted_line.as_bytes();
-        let incoming_len = (line_bytes.len() + 1) as u64;
+    /// Writes a single log line, rolling over seamlessly to `<safe_name>-<NEW_YYYY-MM-DD>.log`
+    /// if the local calendar date has changed. Returns `(active_filename, rolled_over)`.
+    fn write_line(&mut self, formatted_line: &str) -> Result<(String, bool)> {
+        let today = current_local_date_str();
+        let mut rolled_over = false;
 
-        if self.current_size + incoming_len > MAX_LOG_FILE_BYTES {
-            self.rotate()?;
+        if today != self.current_date || self.writer.is_none() {
+            if let Some(mut prev_writer) = self.writer.take() {
+                let _ = prev_writer.flush();
+            }
+
+            let new_path = daily_log_path(&self.log_dir, &self.safe_name, &today);
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&new_path)
+                .with_context(|| {
+                    format!("Failed opening rolled-over daily log {}", new_path.display())
+                })?;
+
+            self.writer = Some(BufWriter::new(file));
+            rolled_over = today != self.current_date;
+            self.current_date = today;
         }
 
         if let Some(writer) = self.writer.as_mut() {
-            writer.write_all(line_bytes)?;
+            writer.write_all(formatted_line.as_bytes())?;
             writer.write_all(b"\n")?;
             writer.flush()?;
-            self.current_size += incoming_len;
         }
 
-        Ok(())
-    }
-
-    fn rotate(&mut self) -> Result<()> {
-        // Flush and close the active file handle before renaming on Windows
-        if let Some(mut writer) = self.writer.take() {
-            let _ = writer.flush();
-        }
-
-        // Delete oldest backup (.log.5) if present
-        let oldest = backup_path(&self.base_path, MAX_LOG_BACKUPS);
-        if oldest.exists() {
-            let _ = fs::remove_file(&oldest);
-        }
-
-        // Shift .log.(i) -> .log.(i+1)
-        for idx in (1..MAX_LOG_BACKUPS).rev() {
-            let src = backup_path(&self.base_path, idx);
-            let dst = backup_path(&self.base_path, idx + 1);
-            if src.exists() {
-                let _ = fs::rename(&src, &dst);
-            }
-        }
-
-        // Rename active .log -> .log.1
-        if self.base_path.exists() {
-            let first_backup = backup_path(&self.base_path, 1);
-            let _ = fs::rename(&self.base_path, &first_backup);
-        }
-
-        // Re-open fresh .log
-        let fresh = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.base_path)?;
-
-        self.writer = Some(BufWriter::new(fresh));
-        self.current_size = 0;
-        Ok(())
+        let active_filename = format!("{}-{}.log", self.safe_name, self.current_date);
+        Ok((active_filename, rolled_over))
     }
 }
 
-fn backup_path(base: &Path, index: usize) -> PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(format!(".{index}"));
-    PathBuf::from(os)
-}
-
-fn sanitize_filename(name: &str) -> String {
+pub fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
@@ -187,6 +185,62 @@ fn sanitize_filename(name: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+fn current_local_date_str() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn daily_log_filename(safe_name: &str, date_str: &str) -> String {
+    format!("{safe_name}-{date_str}.log")
+}
+
+fn daily_log_path(log_dir: &Path, safe_name: &str, date_str: &str) -> PathBuf {
+    log_dir.join(daily_log_filename(safe_name, date_str))
+}
+
+/// Parses `<safe_process_name>-YYYY-MM-DD.log` into `(safe_process_name, NaiveDate)`.
+/// Safely handles process names that themselves contain hyphens or digits.
+fn parse_daily_log_filename(file_name: &str) -> Option<(&str, NaiveDate)> {
+    let stem = file_name.strip_suffix(".log")?;
+    // Suffix `-YYYY-MM-DD` is 11 ASCII bytes; require at least 1 character before it
+    if stem.len() <= 11 {
+        return None;
+    }
+    let split_idx = stem.len() - 11;
+    if !stem.is_char_boundary(split_idx) {
+        return None;
+    }
+
+    let (prefix, date_with_dash) = stem.split_at(split_idx);
+    let date_str = date_with_dash.strip_prefix('-')?;
+    let parsed_date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+    Some((prefix, parsed_date))
+}
+
+/// Discovers all retained daily log files for `safe_name` in `log_dir`, sorted newest date first.
+fn list_process_daily_files(log_dir: &Path, safe_name: &str) -> Vec<(NaiveDate, String, PathBuf)> {
+    let mut matches = Vec::new();
+    if let Ok(entries) = fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some((prefix, date)) = parse_daily_log_filename(fname) {
+                if prefix.eq_ignore_ascii_case(safe_name) {
+                    matches.push((date, date.format("%Y-%m-%d").to_string(), path));
+                }
+            }
+        }
+    }
+
+    // Newest date first
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches
 }
 
 // ============================================================================
@@ -221,14 +275,15 @@ struct ManagedEntry {
     config: RwLock<ProcessConfig>,
     metrics: RwLock<RuntimeMetrics>,
     log_tx: broadcast::Sender<LogEvent>,
-    logger: Arc<StdMutex<RotatingFileLogger>>,
+    logger: Arc<StdMutex<DailyRotatingFileLogger>>,
+    cleanup_notify: Arc<Notify>,
     supervisor_stop_tx: RwLock<Option<watch::Sender<bool>>>,
     supervisor_handle: RwLock<Option<JoinHandle<()>>>,
 }
 
 impl ManagedEntry {
-    fn new(config: ProcessConfig, log_dir: &Path) -> Result<Self> {
-        let logger = RotatingFileLogger::new(log_dir, &config.name)?;
+    fn new(config: ProcessConfig, log_dir: &Path, cleanup_notify: Arc<Notify>) -> Result<Self> {
+        let logger = DailyRotatingFileLogger::new(log_dir, &config.name)?;
         let (log_tx, _) = broadcast::channel(BROADCAST_BUFFER_CAPACITY);
 
         Ok(Self {
@@ -236,6 +291,7 @@ impl ManagedEntry {
             metrics: RwLock::new(RuntimeMetrics::default()),
             log_tx,
             logger: Arc::new(StdMutex::new(logger)),
+            cleanup_notify,
             supervisor_stop_tx: RwLock::new(None),
             supervisor_handle: RwLock::new(None),
         })
@@ -254,24 +310,42 @@ impl ManagedEntry {
             raw_line.to_string()
         };
 
-        // Persist to disk with 10MB rotation inside a tight non-async lock
-        {
-            let logger_arc = Arc::clone(&self.logger);
-            let line_for_disk = formatted.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut guard) = logger_arc.lock() {
-                    if let Err(err) = guard.write_line(&line_for_disk) {
-                        error!("Failed writing process log to disk: {err}");
-                    }
-                }
-            })
-            .await;
-        }
+        let fallback_filename =
+            daily_log_filename(&sanitize_filename(&proc_name), &current_local_date_str());
 
-        // Broadcast to live WebSocket subscribers (ignore SendError when 0 listeners are connected)
+        let logger_arc = Arc::clone(&self.logger);
+        let line_for_disk = formatted.clone();
+        let write_outcome = tokio::task::spawn_blocking(move || {
+            let mut guard = logger_arc
+                .lock()
+                .map_err(|_| anyhow!("Logger mutex poisoned"))?;
+            guard.write_line(&line_for_disk)
+        })
+        .await;
+
+        let active_filename = match write_outcome {
+            Ok(Ok((fname, rolled_over))) => {
+                if rolled_over {
+                    // Trigger asynchronous retention cleanup upon midnight rollover
+                    self.cleanup_notify.notify_one();
+                }
+                fname
+            }
+            Ok(Err(err)) => {
+                error!("Failed writing process daily log to disk: {err}");
+                fallback_filename
+            }
+            Err(err) => {
+                error!("Blocking daily log task panicked: {err}");
+                fallback_filename
+            }
+        };
+
+        // Broadcast to live WebSocket subscribers without dropping connection across rollover
         let _ = self.log_tx.send(LogEvent {
             process_id: proc_id,
             process_name: proc_name,
+            active_filename,
             stream,
             line: formatted,
         });
@@ -288,6 +362,9 @@ impl ManagedEntry {
             _ => 0,
         };
 
+        let active_log_file =
+            daily_log_filename(&sanitize_filename(&cfg.name), &current_local_date_str());
+
         ProcessSnapshot {
             id: cfg.id,
             name: cfg.name,
@@ -301,6 +378,8 @@ impl ManagedEntry {
             restart_delay_ms: cfg.restart_delay_ms,
             max_restarts: cfg.max_restarts,
             log_timestamps: cfg.log_timestamps,
+            log_retention_days: cfg.log_retention_days,
+            active_log_file,
             status: m.status,
             pid: m.pid,
             started_at: m.started_at,
@@ -322,13 +401,13 @@ pub struct ProcessManager {
     db: Database,
     log_dir: PathBuf,
     entries: Arc<RwLock<HashMap<i64, Arc<ManagedEntry>>>>,
-    telemetry_shutdown_tx: Arc<watch::Sender<bool>>,
+    cleanup_notify: Arc<Notify>,
+    background_shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 impl ProcessManager {
-    /// Initializes the ProcessManager, hydrates all saved processes from SQLite,
-    /// launches the 2-second `sysinfo` telemetry background task, and starts any
-    /// processes marked `auto_start = true`.
+    /// Initializes the ProcessManager, prunes expired daily logs, hydrates saved processes,
+    /// launches background telemetry & retention workers, and starts `auto_start == true` processes.
     pub async fn init(db: Database) -> Result<Self> {
         Self::init_with_log_dir(db, PathBuf::from(DEFAULT_LOG_DIR)).await
     }
@@ -339,6 +418,7 @@ impl ProcessManager {
                 .with_context(|| format!("Failed to create log directory {}", log_dir.display()))?;
         }
 
+        let cleanup_notify = Arc::new(Notify::new());
         let stored = db.list_processes().await?;
         let mut map = HashMap::with_capacity(stored.len());
         let mut autostart_ids = Vec::new();
@@ -346,23 +426,34 @@ impl ProcessManager {
         for cfg in stored {
             let id = cfg.id;
             let should_start = cfg.auto_start;
-            let entry = Arc::new(ManagedEntry::new(cfg, &log_dir)?);
+            let entry = Arc::new(ManagedEntry::new(
+                cfg,
+                &log_dir,
+                Arc::clone(&cleanup_notify),
+            )?);
             map.insert(id, entry);
             if should_start {
                 autostart_ids.push(id);
             }
         }
 
-        let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
+        let (background_shutdown_tx, background_shutdown_rx) = watch::channel(false);
 
         let manager = Self {
             db,
             log_dir,
             entries: Arc::new(RwLock::new(map)),
-            telemetry_shutdown_tx: Arc::new(telemetry_shutdown_tx),
+            cleanup_notify,
+            background_shutdown_tx: Arc::new(background_shutdown_tx),
         };
 
-        manager.spawn_telemetry_task(telemetry_shutdown_rx);
+        // Run initial log retention cleanup on WinPM startup
+        if let Err(err) = manager.cleanup_expired_logs().await {
+            warn!("Startup daily log retention cleanup warning: {err}");
+        }
+
+        manager.spawn_telemetry_task(background_shutdown_rx.clone());
+        manager.spawn_retention_cleanup_worker(background_shutdown_rx);
 
         for id in autostart_ids {
             if let Err(err) = manager.start_process(id).await {
@@ -373,18 +464,28 @@ impl ProcessManager {
         Ok(manager)
     }
 
-    /// Registers a new process in SQLite, initializes its log channel, and optionally starts it.
+    /// Registers a new process in SQLite, initializes its daily logger, runs retention cleanup
+    /// if a custom override was specified, and optionally starts it.
     pub async fn create_process(
         &self,
         input: NewProcessConfig,
         start_immediately: bool,
     ) -> Result<ProcessSnapshot> {
         let should_start = start_immediately || input.auto_start;
+        let has_custom_retention = input.log_retention_days.is_some();
         let created = self.db.create_process(input).await?;
         let id = created.id;
 
-        let entry = Arc::new(ManagedEntry::new(created, &self.log_dir)?);
+        let entry = Arc::new(ManagedEntry::new(
+            created,
+            &self.log_dir,
+            Arc::clone(&self.cleanup_notify),
+        )?);
         self.entries.write().await.insert(id, Arc::clone(&entry));
+
+        if has_custom_retention {
+            self.cleanup_notify.notify_one();
+        }
 
         if should_start {
             self.start_process(id).await?;
@@ -393,7 +494,8 @@ impl ProcessManager {
         Ok(entry.snapshot().await)
     }
 
-    /// Updates an existing process configuration. If the process was `ONLINE`, restarts it with the new config.
+    /// Updates an existing process configuration, refreshes its logger if renamed,
+    /// triggers retention cleanup if `log_retention_days` changed, and restarts if previously `ONLINE`.
     pub async fn update_process(
         &self,
         id: i64,
@@ -408,17 +510,26 @@ impl ProcessManager {
 
         let updated = self.db.update_process(id, input).await?;
 
-        // Re-initialize logger if the process was renamed
-        {
-            let old_name = entry.config.read().await.name.clone();
-            if old_name != updated.name {
-                if let Ok(new_logger) = RotatingFileLogger::new(&self.log_dir, &updated.name) {
+        let retention_changed = {
+            let old_cfg = entry.config.read().await;
+            let name_changed = old_cfg.name != updated.name;
+            let ret_changed = old_cfg.log_retention_days != updated.log_retention_days;
+            drop(old_cfg);
+
+            if name_changed {
+                if let Ok(new_logger) = DailyRotatingFileLogger::new(&self.log_dir, &updated.name) {
                     if let Ok(mut guard) = entry.logger.lock() {
                         *guard = new_logger;
                     }
                 }
             }
+
             *entry.config.write().await = updated;
+            ret_changed
+        };
+
+        if retention_changed {
+            let _ = self.cleanup_expired_logs().await;
         }
 
         if was_online {
@@ -440,7 +551,6 @@ impl ProcessManager {
     pub async fn start_process(&self, id: i64) -> Result<ProcessSnapshot> {
         let entry = self.get_entry(id).await?;
 
-        // Prevent duplicate supervisors if already running
         {
             let existing_handle = entry.supervisor_handle.read().await;
             if let Some(h) = existing_handle.as_ref() {
@@ -450,7 +560,6 @@ impl ProcessManager {
             }
         }
 
-        // Reset consecutive crash counter on explicit start
         {
             let mut m = entry.metrics.write().await;
             m.restart_count = 0;
@@ -468,7 +577,6 @@ impl ProcessManager {
 
         *entry.supervisor_handle.write().await = Some(handle);
 
-        // Yield briefly so initial spawn updates PID/status before returning snapshot
         tokio::time::sleep(Duration::from_millis(80)).await;
         Ok(entry.snapshot().await)
     }
@@ -507,9 +615,7 @@ impl ProcessManager {
     pub async fn list_snapshots(&self) -> Vec<ProcessSnapshot> {
         let entries: Vec<Arc<ManagedEntry>> = {
             let map = self.entries.read().await;
-            let mut list: Vec<_> = map.values().cloned().collect();
-            list.sort_by_key(|a| a.log_tx.receiver_count());
-            list
+            map.values().cloned().collect()
         };
 
         let mut snapshots = Vec::with_capacity(entries.len());
@@ -532,21 +638,229 @@ impl ProcessManager {
         Ok(entry.log_tx.subscribe())
     }
 
-    /// Reads the last `max_lines` lines from the process's current on-disk `.log` file.
-    pub async fn read_recent_logs(&self, id: i64, max_lines: usize) -> Result<Vec<String>> {
+    /// Lists available retained log dates (`YYYY-MM-DD`, newest first) for a process.
+    pub async fn list_log_dates(&self, id: i64) -> Result<ProcessLogDates> {
         let entry = self.get_entry(id).await?;
         let proc_name = entry.config.read().await.name.clone();
-        let log_path = self
-            .log_dir
-            .join(format!("{}.log", sanitize_filename(&proc_name)));
+        let safe_name = sanitize_filename(&proc_name);
+        let log_dir = self.log_dir.clone();
 
-        tokio::task::spawn_blocking(move || tail_file_lines(&log_path, max_lines)).await?
+        let today = current_local_date_str();
+        let active_filename = daily_log_filename(&safe_name, &today);
+
+        let dates = tokio::task::spawn_blocking(move || {
+            list_process_daily_files(&log_dir, &safe_name)
+                .into_iter()
+                .map(|(_, date_str, _)| date_str)
+                .collect::<Vec<_>>()
+        })
+        .await?;
+
+        Ok(ProcessLogDates {
+            process_id: id,
+            process_name: proc_name,
+            today,
+            active_filename,
+            dates,
+        })
     }
 
-    /// Cleanly stops the telemetry task and terminates all running Job Objects during service shutdown.
+    /// Reads historical log lines for a process:
+    /// - When `specific_date` is `Some("YYYY-MM-DD")`, reads up to `max_lines` from that exact date's file.
+    /// - When `specific_date` is `None`, reads today's log file first and backfills from the most
+    ///   recent previous date file(s) if today's file has fewer than `max_lines` lines.
+    pub async fn read_logs_history(
+        &self,
+        id: i64,
+        max_lines: usize,
+        specific_date: Option<String>,
+    ) -> Result<LogHistoryResult> {
+        let entry = self.get_entry(id).await?;
+        let proc_name = entry.config.read().await.name.clone();
+        let safe_name = sanitize_filename(&proc_name);
+        let log_dir = self.log_dir.clone();
+
+        let normalized_date = match specific_date.map(|d| d.trim().to_string()) {
+            Some(d) if !d.is_empty() => {
+                NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+                    .with_context(|| format!("Invalid date format '{d}' (expected YYYY-MM-DD)"))?;
+                Some(d)
+            }
+            _ => None,
+        };
+
+        tokio::task::spawn_blocking(move || {
+            let today = current_local_date_str();
+            let daily_files = list_process_daily_files(&log_dir, &safe_name);
+            let dates: Vec<String> = daily_files.iter().map(|(_, ds, _)| ds.clone()).collect();
+
+            if let Some(ref target_date) = normalized_date {
+                let target_filename = daily_log_filename(&safe_name, target_date);
+                let target_path = daily_log_path(&log_dir, &safe_name, target_date);
+                let lines = tail_file_lines(&target_path, max_lines)?;
+                let count = lines.len();
+
+                return Ok(LogHistoryResult {
+                    process_id: id,
+                    process_name: proc_name,
+                    today,
+                    selected_date: normalized_date,
+                    active_filename: target_filename,
+                    dates,
+                    count,
+                    lines,
+                });
+            }
+
+            // Continuous mode: read today's file first, then backfill from older daily files (newest -> oldest)
+            let active_filename = daily_log_filename(&safe_name, &today);
+            let mut remaining = max_lines;
+            let mut chunks_newest_first: Vec<Vec<String>> = Vec::new();
+
+            for (_, _, path) in &daily_files {
+                if remaining == 0 {
+                    break;
+                }
+                let lines = tail_file_lines(path, remaining)?;
+                if !lines.is_empty() {
+                    remaining = remaining.saturating_sub(lines.len());
+                    chunks_newest_first.push(lines);
+                }
+            }
+
+            // Reverse chunks so lines appear in chronological order across midnight boundaries
+            chunks_newest_first.reverse();
+            let combined: Vec<String> = chunks_newest_first.into_iter().flatten().collect();
+            let count = combined.len();
+
+            Ok(LogHistoryResult {
+                process_id: id,
+                process_name: proc_name,
+                today,
+                selected_date: None,
+                active_filename,
+                dates,
+                count,
+                lines: combined,
+            })
+        })
+        .await?
+    }
+
+    /// Reads the entire raw bytes of a daily log file (`<process-name>-YYYY-MM-DD.log`) for browser download.
+    pub async fn read_daily_log_bytes(
+        &self,
+        id: i64,
+        date_opt: Option<String>,
+    ) -> Result<(String, Vec<u8>)> {
+        let entry = self.get_entry(id).await?;
+        let proc_name = entry.config.read().await.name.clone();
+        let safe_name = sanitize_filename(&proc_name);
+        let log_dir = self.log_dir.clone();
+
+        let target_date = match date_opt.map(|s| s.trim().to_string()) {
+            Some(d) if !d.is_empty() => {
+                if NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_err() {
+                    bail!("Invalid date '{d}' (expected YYYY-MM-DD)");
+                }
+                d
+            }
+            _ => current_local_date_str(),
+        };
+
+        tokio::task::spawn_blocking(move || {
+            let filename = daily_log_filename(&safe_name, &target_date);
+            let path = daily_log_path(&log_dir, &safe_name, &target_date);
+            let bytes = if path.exists() {
+                fs::read(&path)?
+            } else {
+                Vec::new()
+            };
+            Ok((filename, bytes))
+        })
+        .await?
+    }
+
+    /// Scans `C:\ProgramData\WinPM\logs\` for `<process-name>-YYYY-MM-DD.log` files and deletes
+    /// any file older than that process's effective retention policy (`process.log_retention_days`
+    /// or global `settings.log_retention_days`, defaulting to 10 days: today + previous 9 days).
+    pub async fn cleanup_expired_logs(&self) -> Result<usize> {
+        let global_days = self
+            .db
+            .get_settings()
+            .await
+            .map(|s| s.log_retention_days)
+            .unwrap_or(DEFAULT_LOG_RETENTION_DAYS)
+            .clamp(1, 365);
+
+        let processes = self.db.list_processes().await.unwrap_or_default();
+        let mut overrides_by_safe_name: HashMap<String, i64> =
+            HashMap::with_capacity(processes.len());
+
+        for proc_cfg in processes {
+            let effective = proc_cfg
+                .log_retention_days
+                .unwrap_or(global_days)
+                .clamp(1, 365);
+            overrides_by_safe_name
+                .insert(sanitize_filename(&proc_cfg.name).to_ascii_lowercase(), effective);
+        }
+
+        let log_dir = self.log_dir.clone();
+        let deleted_count = tokio::task::spawn_blocking(move || -> Result<usize> {
+            if !log_dir.exists() {
+                return Ok(0);
+            }
+
+            let today: NaiveDate = Local::now().date_naive();
+            let mut removed = 0usize;
+
+            for entry in fs::read_dir(&log_dir)?.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some((prefix, file_date)) = parse_daily_log_filename(fname) else {
+                    continue;
+                };
+
+                let effective_days = overrides_by_safe_name
+                    .get(&prefix.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(global_days);
+
+                // Example: effective_days = 10 -> keep age 0..=9 (today + previous 9 days); delete age >= 10
+                let age_days = (today - file_date).num_days();
+                if age_days >= effective_days {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            removed += 1;
+                            info!(
+                                "Pruned expired daily log '{}' (age={}d, retention={}d)",
+                                fname, age_days, effective_days
+                            );
+                        }
+                        Err(err) => {
+                            warn!("Failed deleting expired log '{}': {err}", path.display());
+                        }
+                    }
+                }
+            }
+
+            Ok(removed)
+        })
+        .await??;
+
+        Ok(deleted_count)
+    }
+
+    /// Cleanly stops background tasks and terminates all running Job Objects during service shutdown.
     pub async fn shutdown_all(&self) {
         info!("Shutting down all WinPM managed processes...");
-        let _ = self.telemetry_shutdown_tx.send(true);
+        let _ = self.background_shutdown_tx.send(true);
 
         let ids: Vec<i64> = self.entries.read().await.keys().copied().collect();
         for id in ids {
@@ -565,6 +879,38 @@ impl ProcessManager {
             .ok_or_else(|| anyhow!("Process ID {id} not found"))
     }
 
+    /// Background worker running daily retention cleanup whenever notified (midnight rollover / setting change)
+    /// and periodically every 30 minutes so idle/stopped processes also get pruned promptly after midnight.
+    fn spawn_retention_cleanup_worker(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let manager = self.clone();
+        let notify = Arc::clone(&self.cleanup_notify);
+
+        tokio::spawn(async move {
+            let mut periodic = tokio::time::interval(Duration::from_secs(1800));
+            periodic.tick().await; // consume immediate first tick (already ran during init)
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = notify.notified() => {
+                        if let Err(err) = manager.cleanup_expired_logs().await {
+                            warn!("Rollover log retention cleanup failed: {err}");
+                        }
+                    }
+                    _ = periodic.tick() => {
+                        if let Err(err) = manager.cleanup_expired_logs().await {
+                            warn!("Periodic log retention cleanup failed: {err}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Spawns a background task updating CPU% and RAM bytes for all `ONLINE` PIDs every 2 seconds.
     fn spawn_telemetry_task(&self, mut shutdown_rx: watch::Receiver<bool>) {
         let entries_arc = Arc::clone(&self.entries);
@@ -577,7 +923,6 @@ impl ProcessManager {
             };
 
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
-            // First tick completes immediately; prime baseline CPU counters
             ticker.tick().await;
 
             loop {
@@ -588,7 +933,6 @@ impl ProcessManager {
                         }
                     }
                     _ = ticker.tick() => {
-                        // Collect active (ProcessId -> OS PID) pairs
                         let active_entries: Vec<(Arc<ManagedEntry>, Pid)> = {
                             let map = entries_arc.read().await;
                             let mut active = Vec::new();
@@ -612,7 +956,6 @@ impl ProcessManager {
 
                         for (entry, pid) in active_entries {
                             if let Some(proc_info) = sys.process(pid) {
-                                // Normalize total CPU% across logical cores (0.0..100.0% scale)
                                 let normalized_cpu = (proc_info.cpu_usage() / cpu_count).clamp(0.0, 100.0);
                                 let mem_bytes = proc_info.memory();
 
@@ -654,7 +997,6 @@ async fn run_supervisor_loop(
 
         let cfg = entry.config.read().await.clone();
 
-        // Resolve interpreter alias from `runtimes` table if configured
         let resolved_interpreter = match resolve_interpreter(&db, cfg.interpreter.as_deref()).await
         {
             Ok(interp) => interp,
@@ -735,7 +1077,6 @@ async fn run_supervisor_loop(
             )
             .await;
 
-        // Pump stdout and stderr asynchronously
         let stdout_task = child.stdout.take().map(|stdout| {
             let entry_out = Arc::clone(&entry);
             tokio::spawn(async move {
@@ -756,7 +1097,6 @@ async fn run_supervisor_loop(
             })
         });
 
-        // Await either natural child exit or explicit user stop signal
         let user_stopped: bool;
         let exit_code: Option<i32>;
 
@@ -764,7 +1104,6 @@ async fn run_supervisor_loop(
             _ = stop_rx.changed() => {
                 user_stopped = true;
                 exit_code = None;
-                // Kill entire child process tree via JobObject
                 if let Err(err) = job.terminate(1) {
                     warn!("JobObject::terminate warning for '{}': {err}", cfg.name);
                 }
@@ -779,14 +1118,12 @@ async fn run_supervisor_loop(
                         None
                     }
                 };
-                // Ensure any orphaned sub-processes in the job tree are also reaped
                 let _ = job.terminate(exit_code.unwrap_or(1) as u32);
             }
         }
 
         drop(job);
 
-        // Drain remaining buffered stdout/stderr lines
         if let Some(t) = stdout_task {
             let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
         }
@@ -810,7 +1147,6 @@ async fn run_supervisor_loop(
             break;
         }
 
-        // Process exited unexpectedly (or finished execution)
         {
             let mut m = entry.metrics.write().await;
             m.pid = None;
@@ -829,7 +1165,6 @@ async fn run_supervisor_loop(
             )
             .await;
 
-        // Reset consecutive failure streak if process ran stably for at least 60 seconds
         if spawn_instant.elapsed() >= Duration::from_secs(60) {
             consecutive_failures = 0;
         }
@@ -888,8 +1223,6 @@ async fn run_supervisor_loop(
     }
 }
 
-/// Resolves an interpreter string: if it matches a saved `Runtime` alias in SQLite,
-/// returns that runtime's executable path; otherwise treats it as a literal path/binary.
 async fn resolve_interpreter(db: &Database, raw: Option<&str>) -> Result<Option<String>> {
     let trimmed = match raw.map(str::trim) {
         Some(s) if !s.is_empty() => s,
@@ -903,8 +1236,6 @@ async fn resolve_interpreter(db: &Database, raw: Option<&str>) -> Result<Option<
     Ok(Some(trimmed.to_string()))
 }
 
-/// Spawns `<interpreter> <script> <args>` (or `<script> <args>`), injects the interpreter's
-/// parent directory at the front of `PATH`, and binds the child to a dedicated `JobObject`.
 fn spawn_job_wrapped_child(
     cfg: &ProcessConfig,
     interpreter: Option<&str>,
@@ -921,7 +1252,6 @@ fn spawn_job_wrapped_child(
         _ => (cfg.script.clone(), cfg.args.clone()),
     };
 
-    // Support Windows `.cmd` / `.bat` scripts seamlessly when invoked directly without an interpreter
     let (actual_program, actual_args) = if is_batch_script(&program) {
         let mut cmd_args = Vec::with_capacity(2 + full_args.len());
         cmd_args.push("/C".to_string());
@@ -944,7 +1274,6 @@ fn spawn_job_wrapped_child(
         cmd.current_dir(&cfg.working_dir);
     }
 
-    // Build merged environment map preserving Windows case-insensitive `Path` handling
     let merged_env = build_child_environment(&cfg.env_vars, interpreter);
     cmd.env_clear();
     cmd.envs(merged_env);
@@ -957,7 +1286,6 @@ fn spawn_job_wrapped_child(
     })?;
 
     if let Err(err) = job.assign_child(&child) {
-        // Never leave an unassigned orphan process running if Job assignment fails
         let _ = child.start_kill();
         return Err(err);
     }
@@ -970,16 +1298,12 @@ fn is_batch_script(program: &str) -> bool {
     lower.ends_with(".cmd") || lower.ends_with(".bat")
 }
 
-/// Merges OS environment variables with process-specific `env_vars` and prepends
-/// the interpreter's parent directory to `Path` so child tools (`npm`, `node`, `pip`, etc.)
-/// resolve to the exact NVM / isolated runtime directory.
 fn build_child_environment(
     custom_env: &HashMap<String, String>,
     interpreter: Option<&str>,
 ) -> HashMap<String, String> {
     let mut env_map: HashMap<String, String> = env::vars().collect();
 
-    // Locate the existing Path key regardless of casing (`Path`, `PATH`, etc.)
     let mut path_key = env_map
         .keys()
         .find(|k| k.eq_ignore_ascii_case("PATH"))
@@ -1018,13 +1342,11 @@ fn should_attempt_restart(cfg: &ProcessConfig, consecutive_failures: u64) -> boo
         return false;
     }
     if cfg.max_restarts < 0 {
-        // Negative max_restarts allows unlimited auto-restarts
         return true;
     }
     consecutive_failures <= (cfg.max_restarts as u64)
 }
 
-/// Exponential backoff: `base_delay * 2^(attempt - 1)`, clamped to `[100ms, 5m]`.
 fn compute_backoff_ms(base_delay_ms: i64, attempt: u64) -> u64 {
     let base = (base_delay_ms.max(100)) as u64;
     let shift = attempt.saturating_sub(1).min(16) as u32;
@@ -1032,7 +1354,6 @@ fn compute_backoff_ms(base_delay_ms: i64, attempt: u64) -> u64 {
     base.saturating_mul(factor).min(MAX_BACKOFF_MS)
 }
 
-/// Sleeps for `delay_ms` or returns `true` immediately if a stop signal arrives.
 async fn wait_or_cancelled(delay_ms: u64, stop_rx: &mut watch::Receiver<bool>) -> bool {
     if *stop_rx.borrow() {
         return true;
@@ -1043,7 +1364,8 @@ async fn wait_or_cancelled(delay_ms: u64, stop_rx: &mut watch::Receiver<bool>) -
     }
 }
 
-/// Efficiently reads up to the last `max_lines` lines from a log file by seeking near EOF.
+/// Efficiently reads up to the last `max_lines` lines from a daily log file by dynamically
+/// expanding the seek window from EOF when `max_lines` is large.
 fn tail_file_lines(path: &Path, max_lines: usize) -> Result<Vec<String>> {
     if max_lines == 0 || !path.exists() {
         return Ok(Vec::new());
@@ -1055,8 +1377,9 @@ fn tail_file_lines(path: &Path, max_lines: usize) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
-    // Read up to the last 256 KB (or full file if smaller) for fast dashboard hydration
-    let window: u64 = len.min(256 * 1024);
+    // Estimate ~256 bytes/line with a minimum 256 KB window, capped at file length (up to 16 MB tail window)
+    let estimated_bytes = (max_lines as u64).saturating_mul(256).clamp(256 * 1024, 16 * 1024 * 1024);
+    let window: u64 = len.min(estimated_bytes);
     file.seek(SeekFrom::End(-(window as i64)))?;
 
     let mut buf = Vec::with_capacity(window as usize);
@@ -1065,7 +1388,6 @@ fn tail_file_lines(path: &Path, max_lines: usize) -> Result<Vec<String>> {
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
 
-    // If we seeked mid-file, drop the potentially partial first line
     if window < len && !lines.is_empty() {
         lines.remove(0);
     }

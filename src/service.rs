@@ -164,6 +164,55 @@ pub fn uninstall_service() -> Result<()> {
     Ok(())
 }
 
+/// Inspects SCM to check whether the `WinPM` Windows Service is currently running and,
+/// if `start_requested` is true, restarts or starts it so newly migrated SQLite processes
+/// are immediately spawned inside Session 0 Job Objects.
+pub fn reload_or_start_service_if_installed(start_requested: bool) -> Result<Option<String>> {
+    let Ok(service_manager) =
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return Ok(None);
+    };
+
+    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START;
+    let Ok(service) = service_manager.open_service(SERVICE_NAME, access) else {
+        return Ok(None);
+    };
+
+    let status = service
+        .query_status()
+        .context("Failed querying WinPM service status")?;
+
+    if !start_requested {
+        return Ok(Some(format!(
+            "WinPM service is currently {:?} (--no-start specified; processes saved to SQLite for next start).",
+            status.current_state
+        )));
+    }
+
+    if status.current_state != ServiceState::Stopped {
+        let _ = service.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(350));
+            if let Ok(curr) = service.query_status() {
+                if curr.current_state == ServiceState::Stopped {
+                    break;
+                }
+            }
+        }
+    }
+
+    service
+        .start::<&OsStr>(&[])
+        .context("Failed starting WinPM Windows Service after migration")?;
+
+    Ok(Some(
+        "WinPM Windows Service restarted; migrated processes are now running in Session 0 Job Objects."
+            .to_string(),
+    ))
+}
+
 /// Entry point invoked by `winpm service --port <PORT>` when started by Windows SCM.
 pub fn dispatch_service(port: u16) -> Result<()> {
     let _ = CONFIGURED_PORT.set(port);
@@ -193,7 +242,10 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                info!("Received SCM {:?} signal; initiating graceful shutdown...", control_event);
+                info!(
+                    "Received SCM {:?} signal; initiating graceful shutdown...",
+                    control_event
+                );
                 if let Ok(mut guard) = shutdown_tx_cell.lock() {
                     if let Some(tx) = guard.take() {
                         let _ = tx.send(());
@@ -299,8 +351,8 @@ where
     let db = Database::init_default().context("Failed initializing WinPM SQLite database")?;
     info!("Database initialized at {}", db.path().display());
 
-    // ProcessManager::init loads all configured processes from SQLite and automatically
-    // spawns every process where `auto_start == true`, plus starts the 2s sysinfo telemetry task.
+    // ProcessManager::init loads all configured processes from SQLite, prunes expired daily logs,
+    // spawns every process where `auto_start == true`, and starts background telemetry & retention workers.
     info!("Initializing ProcessManager and launching auto-start processes...");
     let pm = ProcessManager::init(db.clone())
         .await
