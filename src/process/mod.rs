@@ -1,0 +1,1079 @@
+pub mod job;
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
+
+use crate::db::{Database, NewProcessConfig, ProcessConfig};
+use crate::process::job::JobObject;
+
+pub const DEFAULT_LOG_DIR: &str = r"C:\ProgramData\WinPM\logs";
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
+const MAX_LOG_BACKUPS: usize = 5;
+const BROADCAST_BUFFER_CAPACITY: usize = 1024;
+const MAX_BACKOFF_MS: u64 = 300_000; // Cap exponential backoff at 5 minutes
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Runtime lifecycle status of a managed process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ProcessStatus {
+    Online,
+    Stopped,
+    Errored,
+}
+
+/// Stream origin for a single log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    System,
+}
+
+/// Real-time log payload emitted over the per-process `broadcast` channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEvent {
+    pub process_id: i64,
+    pub process_name: String,
+    pub stream: LogStream,
+    pub line: String,
+}
+
+/// Serializable snapshot combining database config and live runtime metrics for API/UI consumers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessSnapshot {
+    pub id: i64,
+    pub name: String,
+    pub interpreter: Option<String>,
+    pub script: String,
+    pub args: Vec<String>,
+    pub working_dir: String,
+    pub env_vars: HashMap<String, String>,
+    pub auto_start: bool,
+    pub auto_restart: bool,
+    pub restart_delay_ms: i64,
+    pub max_restarts: i64,
+    pub log_timestamps: bool,
+    pub status: ProcessStatus,
+    pub pid: Option<u32>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub uptime_secs: u64,
+    pub restart_count: u64,
+    pub cpu_usage: f32,
+    pub memory_bytes: u64,
+    pub last_exit_code: Option<i32>,
+}
+
+// ============================================================================
+// Rotating File Logger (10 MB limit, 5 backups)
+// ============================================================================
+
+struct RotatingFileLogger {
+    base_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    current_size: u64,
+}
+
+impl RotatingFileLogger {
+    fn new(log_dir: &Path, process_name: &str) -> Result<Self> {
+        if !log_dir.exists() {
+            fs::create_dir_all(log_dir)
+                .with_context(|| format!("Failed to create log dir {}", log_dir.display()))?;
+        }
+
+        let safe_name = sanitize_filename(process_name);
+        let base_path = log_dir.join(format!("{safe_name}.log"));
+        let current_size = fs::metadata(&base_path).map(|m| m.len()).unwrap_or(0);
+
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&base_path)
+            .with_context(|| format!("Failed to open log file {}", base_path.display()))?;
+
+        Ok(Self {
+            base_path,
+            writer: Some(BufWriter::new(file)),
+            current_size,
+        })
+    }
+
+    fn write_line(&mut self, formatted_line: &str) -> Result<()> {
+        let line_bytes = formatted_line.as_bytes();
+        let incoming_len = (line_bytes.len() + 1) as u64;
+
+        if self.current_size + incoming_len > MAX_LOG_FILE_BYTES {
+            self.rotate()?;
+        }
+
+        if let Some(writer) = self.writer.as_mut() {
+            writer.write_all(line_bytes)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            self.current_size += incoming_len;
+        }
+
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        // Flush and close the active file handle before renaming on Windows
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+        }
+
+        // Delete oldest backup (.log.5) if present
+        let oldest = backup_path(&self.base_path, MAX_LOG_BACKUPS);
+        if oldest.exists() {
+            let _ = fs::remove_file(&oldest);
+        }
+
+        // Shift .log.(i) -> .log.(i+1)
+        for idx in (1..MAX_LOG_BACKUPS).rev() {
+            let src = backup_path(&self.base_path, idx);
+            let dst = backup_path(&self.base_path, idx + 1);
+            if src.exists() {
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+
+        // Rename active .log -> .log.1
+        if self.base_path.exists() {
+            let first_backup = backup_path(&self.base_path, 1);
+            let _ = fs::rename(&self.base_path, &first_backup);
+        }
+
+        // Re-open fresh .log
+        let fresh = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.base_path)?;
+
+        self.writer = Some(BufWriter::new(fresh));
+        self.current_size = 0;
+        Ok(())
+    }
+}
+
+fn backup_path(base: &Path, index: usize) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{index}"));
+    PathBuf::from(os)
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect()
+}
+
+// ============================================================================
+// Internal Managed Process State
+// ============================================================================
+
+struct RuntimeMetrics {
+    status: ProcessStatus,
+    pid: Option<u32>,
+    started_at: Option<DateTime<Utc>>,
+    restart_count: u64,
+    cpu_usage: f32,
+    memory_bytes: u64,
+    last_exit_code: Option<i32>,
+}
+
+impl Default for RuntimeMetrics {
+    fn default() -> Self {
+        Self {
+            status: ProcessStatus::Stopped,
+            pid: None,
+            started_at: None,
+            restart_count: 0,
+            cpu_usage: 0.0,
+            memory_bytes: 0,
+            last_exit_code: None,
+        }
+    }
+}
+
+struct ManagedEntry {
+    config: RwLock<ProcessConfig>,
+    metrics: RwLock<RuntimeMetrics>,
+    log_tx: broadcast::Sender<LogEvent>,
+    logger: Arc<StdMutex<RotatingFileLogger>>,
+    supervisor_stop_tx: RwLock<Option<watch::Sender<bool>>>,
+    supervisor_handle: RwLock<Option<JoinHandle<()>>>,
+}
+
+impl ManagedEntry {
+    fn new(config: ProcessConfig, log_dir: &Path) -> Result<Self> {
+        let logger = RotatingFileLogger::new(log_dir, &config.name)?;
+        let (log_tx, _) = broadcast::channel(BROADCAST_BUFFER_CAPACITY);
+
+        Ok(Self {
+            config: RwLock::new(config),
+            metrics: RwLock::new(RuntimeMetrics::default()),
+            log_tx,
+            logger: Arc::new(StdMutex::new(logger)),
+            supervisor_stop_tx: RwLock::new(None),
+            supervisor_handle: RwLock::new(None),
+        })
+    }
+
+    async fn emit_log(&self, stream: LogStream, raw_line: &str) {
+        let (proc_id, proc_name, with_ts) = {
+            let cfg = self.config.read().await;
+            (cfg.id, cfg.name.clone(), cfg.log_timestamps)
+        };
+
+        let formatted = if with_ts {
+            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+            format!("[{ts}] {raw_line}")
+        } else {
+            raw_line.to_string()
+        };
+
+        // Persist to disk with 10MB rotation inside a tight non-async lock
+        {
+            let logger_arc = Arc::clone(&self.logger);
+            let line_for_disk = formatted.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = logger_arc.lock() {
+                    if let Err(err) = guard.write_line(&line_for_disk) {
+                        error!("Failed writing process log to disk: {err}");
+                    }
+                }
+            })
+            .await;
+        }
+
+        // Broadcast to live WebSocket subscribers (ignore SendError when 0 listeners are connected)
+        let _ = self.log_tx.send(LogEvent {
+            process_id: proc_id,
+            process_name: proc_name,
+            stream,
+            line: formatted,
+        });
+    }
+
+    async fn snapshot(&self) -> ProcessSnapshot {
+        let cfg = self.config.read().await.clone();
+        let m = self.metrics.read().await;
+
+        let uptime_secs = match (m.status, m.started_at) {
+            (ProcessStatus::Online, Some(started)) => {
+                (Utc::now() - started).num_seconds().max(0) as u64
+            }
+            _ => 0,
+        };
+
+        ProcessSnapshot {
+            id: cfg.id,
+            name: cfg.name,
+            interpreter: cfg.interpreter,
+            script: cfg.script,
+            args: cfg.args,
+            working_dir: cfg.working_dir,
+            env_vars: cfg.env_vars,
+            auto_start: cfg.auto_start,
+            auto_restart: cfg.auto_restart,
+            restart_delay_ms: cfg.restart_delay_ms,
+            max_restarts: cfg.max_restarts,
+            log_timestamps: cfg.log_timestamps,
+            status: m.status,
+            pid: m.pid,
+            started_at: m.started_at,
+            uptime_secs,
+            restart_count: m.restart_count,
+            cpu_usage: m.cpu_usage,
+            memory_bytes: m.memory_bytes,
+            last_exit_code: m.last_exit_code,
+        }
+    }
+}
+
+// ============================================================================
+// ProcessManager Public Facade
+// ============================================================================
+
+#[derive(Clone)]
+pub struct ProcessManager {
+    db: Database,
+    log_dir: PathBuf,
+    entries: Arc<RwLock<HashMap<i64, Arc<ManagedEntry>>>>,
+    telemetry_shutdown_tx: Arc<watch::Sender<bool>>,
+}
+
+impl ProcessManager {
+    /// Initializes the ProcessManager, hydrates all saved processes from SQLite,
+    /// launches the 2-second `sysinfo` telemetry background task, and starts any
+    /// processes marked `auto_start = true`.
+    pub async fn init(db: Database) -> Result<Self> {
+        Self::init_with_log_dir(db, PathBuf::from(DEFAULT_LOG_DIR)).await
+    }
+
+    pub async fn init_with_log_dir(db: Database, log_dir: PathBuf) -> Result<Self> {
+        if !log_dir.exists() {
+            fs::create_dir_all(&log_dir)
+                .with_context(|| format!("Failed to create log directory {}", log_dir.display()))?;
+        }
+
+        let stored = db.list_processes().await?;
+        let mut map = HashMap::with_capacity(stored.len());
+        let mut autostart_ids = Vec::new();
+
+        for cfg in stored {
+            let id = cfg.id;
+            let should_start = cfg.auto_start;
+            let entry = Arc::new(ManagedEntry::new(cfg, &log_dir)?);
+            map.insert(id, entry);
+            if should_start {
+                autostart_ids.push(id);
+            }
+        }
+
+        let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
+
+        let manager = Self {
+            db,
+            log_dir,
+            entries: Arc::new(RwLock::new(map)),
+            telemetry_shutdown_tx: Arc::new(telemetry_shutdown_tx),
+        };
+
+        manager.spawn_telemetry_task(telemetry_shutdown_rx);
+
+        for id in autostart_ids {
+            if let Err(err) = manager.start_process(id).await {
+                error!("Failed auto-starting process {id}: {err}");
+            }
+        }
+
+        Ok(manager)
+    }
+
+    /// Registers a new process in SQLite, initializes its log channel, and optionally starts it.
+    pub async fn create_process(
+        &self,
+        input: NewProcessConfig,
+        start_immediately: bool,
+    ) -> Result<ProcessSnapshot> {
+        let should_start = start_immediately || input.auto_start;
+        let created = self.db.create_process(input).await?;
+        let id = created.id;
+
+        let entry = Arc::new(ManagedEntry::new(created, &self.log_dir)?);
+        self.entries.write().await.insert(id, Arc::clone(&entry));
+
+        if should_start {
+            self.start_process(id).await?;
+        }
+
+        Ok(entry.snapshot().await)
+    }
+
+    /// Updates an existing process configuration. If the process was `ONLINE`, restarts it with the new config.
+    pub async fn update_process(
+        &self,
+        id: i64,
+        input: NewProcessConfig,
+    ) -> Result<ProcessSnapshot> {
+        let entry = self.get_entry(id).await?;
+        let was_online = entry.metrics.read().await.status == ProcessStatus::Online;
+
+        if was_online {
+            self.stop_process(id).await?;
+        }
+
+        let updated = self.db.update_process(id, input).await?;
+
+        // Re-initialize logger if the process was renamed
+        {
+            let old_name = entry.config.read().await.name.clone();
+            if old_name != updated.name {
+                if let Ok(new_logger) = RotatingFileLogger::new(&self.log_dir, &updated.name) {
+                    if let Ok(mut guard) = entry.logger.lock() {
+                        *guard = new_logger;
+                    }
+                }
+            }
+            *entry.config.write().await = updated;
+        }
+
+        if was_online {
+            self.start_process(id).await?;
+        }
+
+        Ok(entry.snapshot().await)
+    }
+
+    /// Stops a process (if running) and deletes it from SQLite and memory.
+    pub async fn delete_process(&self, id: i64) -> Result<()> {
+        let _ = self.stop_process(id).await;
+        self.entries.write().await.remove(&id);
+        self.db.delete_process(id).await?;
+        Ok(())
+    }
+
+    /// Starts a process and launches its crash-watching supervisor loop.
+    pub async fn start_process(&self, id: i64) -> Result<ProcessSnapshot> {
+        let entry = self.get_entry(id).await?;
+
+        // Prevent duplicate supervisors if already running
+        {
+            let existing_handle = entry.supervisor_handle.read().await;
+            if let Some(h) = existing_handle.as_ref() {
+                if !h.is_finished() {
+                    return Ok(entry.snapshot().await);
+                }
+            }
+        }
+
+        // Reset consecutive crash counter on explicit start
+        {
+            let mut m = entry.metrics.write().await;
+            m.restart_count = 0;
+            m.last_exit_code = None;
+        }
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        *entry.supervisor_stop_tx.write().await = Some(stop_tx);
+
+        let entry_clone = Arc::clone(&entry);
+        let db_clone = self.db.clone();
+        let handle = tokio::spawn(async move {
+            run_supervisor_loop(entry_clone, db_clone, stop_rx).await;
+        });
+
+        *entry.supervisor_handle.write().await = Some(handle);
+
+        // Yield briefly so initial spawn updates PID/status before returning snapshot
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        Ok(entry.snapshot().await)
+    }
+
+    /// Gracefully cancels the supervisor loop and terminates the process's Windows Job Object tree.
+    pub async fn stop_process(&self, id: i64) -> Result<ProcessSnapshot> {
+        let entry = self.get_entry(id).await?;
+
+        if let Some(stop_tx) = entry.supervisor_stop_tx.write().await.take() {
+            let _ = stop_tx.send(true);
+        }
+
+        if let Some(handle) = entry.supervisor_handle.write().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+
+        {
+            let mut m = entry.metrics.write().await;
+            m.status = ProcessStatus::Stopped;
+            m.pid = None;
+            m.started_at = None;
+            m.cpu_usage = 0.0;
+            m.memory_bytes = 0;
+        }
+
+        Ok(entry.snapshot().await)
+    }
+
+    /// Stops and immediately starts a process, resetting its crash restart count.
+    pub async fn restart_process(&self, id: i64) -> Result<ProcessSnapshot> {
+        self.stop_process(id).await?;
+        self.start_process(id).await
+    }
+
+    /// Lists snapshots of all configured processes sorted by ID.
+    pub async fn list_snapshots(&self) -> Vec<ProcessSnapshot> {
+        let entries: Vec<Arc<ManagedEntry>> = {
+            let map = self.entries.read().await;
+            let mut list: Vec<_> = map.values().cloned().collect();
+            list.sort_by_key(|a| a.log_tx.receiver_count());
+            list
+        };
+
+        let mut snapshots = Vec::with_capacity(entries.len());
+        for entry in entries {
+            snapshots.push(entry.snapshot().await);
+        }
+        snapshots.sort_by_key(|s| s.id);
+        snapshots
+    }
+
+    /// Retrieves a single process snapshot by ID.
+    pub async fn get_snapshot(&self, id: i64) -> Result<ProcessSnapshot> {
+        let entry = self.get_entry(id).await?;
+        Ok(entry.snapshot().await)
+    }
+
+    /// Subscribes to real-time `LogEvent` lines for a specific process.
+    pub async fn subscribe_logs(&self, id: i64) -> Result<broadcast::Receiver<LogEvent>> {
+        let entry = self.get_entry(id).await?;
+        Ok(entry.log_tx.subscribe())
+    }
+
+    /// Reads the last `max_lines` lines from the process's current on-disk `.log` file.
+    pub async fn read_recent_logs(&self, id: i64, max_lines: usize) -> Result<Vec<String>> {
+        let entry = self.get_entry(id).await?;
+        let proc_name = entry.config.read().await.name.clone();
+        let log_path = self
+            .log_dir
+            .join(format!("{}.log", sanitize_filename(&proc_name)));
+
+        tokio::task::spawn_blocking(move || tail_file_lines(&log_path, max_lines)).await?
+    }
+
+    /// Cleanly stops the telemetry task and terminates all running Job Objects during service shutdown.
+    pub async fn shutdown_all(&self) {
+        info!("Shutting down all WinPM managed processes...");
+        let _ = self.telemetry_shutdown_tx.send(true);
+
+        let ids: Vec<i64> = self.entries.read().await.keys().copied().collect();
+        for id in ids {
+            if let Err(err) = self.stop_process(id).await {
+                warn!("Error stopping process {id} during shutdown: {err}");
+            }
+        }
+    }
+
+    async fn get_entry(&self, id: i64) -> Result<Arc<ManagedEntry>> {
+        self.entries
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Process ID {id} not found"))
+    }
+
+    /// Spawns a background task updating CPU% and RAM bytes for all `ONLINE` PIDs every 2 seconds.
+    fn spawn_telemetry_task(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let entries_arc = Arc::clone(&self.entries);
+
+        tokio::spawn(async move {
+            let mut sys = System::new();
+            let cpu_count = {
+                sys.refresh_cpu_all();
+                sys.cpus().len().max(1) as f32
+            };
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            // First tick completes immediately; prime baseline CPU counters
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        // Collect active (ProcessId -> OS PID) pairs
+                        let active_entries: Vec<(Arc<ManagedEntry>, Pid)> = {
+                            let map = entries_arc.read().await;
+                            let mut active = Vec::new();
+                            for entry in map.values() {
+                                let m = entry.metrics.read().await;
+                                if m.status == ProcessStatus::Online {
+                                    if let Some(raw_pid) = m.pid {
+                                        active.push((Arc::clone(entry), Pid::from_u32(raw_pid)));
+                                    }
+                                }
+                            }
+                            active
+                        };
+
+                        if active_entries.is_empty() {
+                            continue;
+                        }
+
+                        let pids: Vec<Pid> = active_entries.iter().map(|(_, p)| *p).collect();
+                        sys.refresh_processes(ProcessesToUpdate::Some(&pids), true);
+
+                        for (entry, pid) in active_entries {
+                            if let Some(proc_info) = sys.process(pid) {
+                                // Normalize total CPU% across logical cores (0.0..100.0% scale)
+                                let normalized_cpu = (proc_info.cpu_usage() / cpu_count).clamp(0.0, 100.0);
+                                let mem_bytes = proc_info.memory();
+
+                                let mut m = entry.metrics.write().await;
+                                if m.status == ProcessStatus::Online && m.pid == Some(pid.as_u32()) {
+                                    m.cpu_usage = (normalized_cpu * 100.0).round() / 100.0;
+                                    m.memory_bytes = mem_bytes;
+                                }
+                            } else {
+                                let mut m = entry.metrics.write().await;
+                                if m.pid == Some(pid.as_u32()) {
+                                    m.cpu_usage = 0.0;
+                                    m.memory_bytes = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+// ============================================================================
+// Per-Process Supervisor, Spawner & Exponential Backoff
+// ============================================================================
+
+async fn run_supervisor_loop(
+    entry: Arc<ManagedEntry>,
+    db: Database,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut consecutive_failures: u64 = 0;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        let cfg = entry.config.read().await.clone();
+
+        // Resolve interpreter alias from `runtimes` table if configured
+        let resolved_interpreter = match resolve_interpreter(&db, cfg.interpreter.as_deref()).await
+        {
+            Ok(interp) => interp,
+            Err(err) => {
+                entry
+                    .emit_log(
+                        LogStream::System,
+                        &format!("[WinPM] Failed resolving runtime interpreter: {err}"),
+                    )
+                    .await;
+                let mut m = entry.metrics.write().await;
+                m.status = ProcessStatus::Errored;
+                m.pid = None;
+                break;
+            }
+        };
+
+        let spawn_result = spawn_job_wrapped_child(&cfg, resolved_interpreter.as_deref());
+
+        let (mut child, job) = match spawn_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                entry
+                    .emit_log(
+                        LogStream::System,
+                        &format!("[WinPM] Spawn failed for '{}': {err}", cfg.name),
+                    )
+                    .await;
+
+                consecutive_failures += 1;
+                if !should_attempt_restart(&cfg, consecutive_failures) {
+                    let mut m = entry.metrics.write().await;
+                    m.status = ProcessStatus::Errored;
+                    m.pid = None;
+                    m.cpu_usage = 0.0;
+                    m.memory_bytes = 0;
+                    break;
+                }
+
+                let backoff = compute_backoff_ms(cfg.restart_delay_ms, consecutive_failures);
+                entry
+                    .emit_log(
+                        LogStream::System,
+                        &format!(
+                            "[WinPM] Retrying spawn in {backoff}ms (attempt {consecutive_failures}/{})",
+                            cfg.max_restarts
+                        ),
+                    )
+                    .await;
+
+                if wait_or_cancelled(backoff, &mut stop_rx).await {
+                    break;
+                }
+                {
+                    let mut m = entry.metrics.write().await;
+                    m.restart_count += 1;
+                }
+                continue;
+            }
+        };
+
+        let pid = child.id().unwrap_or(0);
+        let spawn_instant = tokio::time::Instant::now();
+
+        {
+            let mut m = entry.metrics.write().await;
+            m.status = ProcessStatus::Online;
+            m.pid = if pid > 0 { Some(pid) } else { None };
+            m.started_at = Some(Utc::now());
+            m.cpu_usage = 0.0;
+            m.memory_bytes = 0;
+        }
+
+        entry
+            .emit_log(
+                LogStream::System,
+                &format!("[WinPM] Process '{}' started (PID {pid})", cfg.name),
+            )
+            .await;
+
+        // Pump stdout and stderr asynchronously
+        let stdout_task = child.stdout.take().map(|stdout| {
+            let entry_out = Arc::clone(&entry);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    entry_out.emit_log(LogStream::Stdout, &line).await;
+                }
+            })
+        });
+
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let entry_err = Arc::clone(&entry);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    entry_err.emit_log(LogStream::Stderr, &line).await;
+                }
+            })
+        });
+
+        // Await either natural child exit or explicit user stop signal
+        let user_stopped: bool;
+        let exit_code: Option<i32>;
+
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                user_stopped = true;
+                exit_code = None;
+                // Kill entire child process tree via JobObject
+                if let Err(err) = job.terminate(1) {
+                    warn!("JobObject::terminate warning for '{}': {err}", cfg.name);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            }
+            wait_res = child.wait() => {
+                user_stopped = *stop_rx.borrow();
+                exit_code = match wait_res {
+                    Ok(status) => status.code(),
+                    Err(err) => {
+                        error!("Error waiting on child '{}': {err}", cfg.name);
+                        None
+                    }
+                };
+                // Ensure any orphaned sub-processes in the job tree are also reaped
+                let _ = job.terminate(exit_code.unwrap_or(1) as u32);
+            }
+        }
+
+        drop(job);
+
+        // Drain remaining buffered stdout/stderr lines
+        if let Some(t) = stdout_task {
+            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+        }
+        if let Some(t) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+        }
+
+        if user_stopped {
+            entry
+                .emit_log(
+                    LogStream::System,
+                    &format!("[WinPM] Process '{}' stopped by operator", cfg.name),
+                )
+                .await;
+            let mut m = entry.metrics.write().await;
+            m.status = ProcessStatus::Stopped;
+            m.pid = None;
+            m.started_at = None;
+            m.cpu_usage = 0.0;
+            m.memory_bytes = 0;
+            break;
+        }
+
+        // Process exited unexpectedly (or finished execution)
+        {
+            let mut m = entry.metrics.write().await;
+            m.pid = None;
+            m.cpu_usage = 0.0;
+            m.memory_bytes = 0;
+            m.last_exit_code = exit_code;
+        }
+
+        entry
+            .emit_log(
+                LogStream::System,
+                &format!(
+                    "[WinPM] Process '{}' exited unexpectedly (code: {:?})",
+                    cfg.name, exit_code
+                ),
+            )
+            .await;
+
+        // Reset consecutive failure streak if process ran stably for at least 60 seconds
+        if spawn_instant.elapsed() >= Duration::from_secs(60) {
+            consecutive_failures = 0;
+        }
+        consecutive_failures += 1;
+
+        let latest_cfg = entry.config.read().await.clone();
+        if !should_attempt_restart(&latest_cfg, consecutive_failures) {
+            let final_status = if exit_code == Some(0) && !latest_cfg.auto_restart {
+                ProcessStatus::Stopped
+            } else {
+                ProcessStatus::Errored
+            };
+
+            entry
+                .emit_log(
+                    LogStream::System,
+                    &format!(
+                        "[WinPM] Process '{}' marked {:?} (auto_restart={}, consecutive_failures={}/{})",
+                        latest_cfg.name,
+                        final_status,
+                        latest_cfg.auto_restart,
+                        consecutive_failures,
+                        latest_cfg.max_restarts
+                    ),
+                )
+                .await;
+
+            let mut m = entry.metrics.write().await;
+            m.status = final_status;
+            m.started_at = None;
+            break;
+        }
+
+        let backoff_ms = compute_backoff_ms(latest_cfg.restart_delay_ms, consecutive_failures);
+        entry
+            .emit_log(
+                LogStream::System,
+                &format!(
+                    "[WinPM] Auto-restarting '{}' in {}ms (attempt {}/{})",
+                    latest_cfg.name, backoff_ms, consecutive_failures, latest_cfg.max_restarts
+                ),
+            )
+            .await;
+
+        if wait_or_cancelled(backoff_ms, &mut stop_rx).await {
+            let mut m = entry.metrics.write().await;
+            m.status = ProcessStatus::Stopped;
+            m.started_at = None;
+            break;
+        }
+
+        {
+            let mut m = entry.metrics.write().await;
+            m.restart_count += 1;
+        }
+    }
+}
+
+/// Resolves an interpreter string: if it matches a saved `Runtime` alias in SQLite,
+/// returns that runtime's executable path; otherwise treats it as a literal path/binary.
+async fn resolve_interpreter(db: &Database, raw: Option<&str>) -> Result<Option<String>> {
+    let trimmed = match raw.map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => return Ok(None),
+    };
+
+    if let Some(rt) = db.get_runtime_by_name(trimmed.to_string()).await? {
+        return Ok(Some(rt.path));
+    }
+
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Spawns `<interpreter> <script> <args>` (or `<script> <args>`), injects the interpreter's
+/// parent directory at the front of `PATH`, and binds the child to a dedicated `JobObject`.
+fn spawn_job_wrapped_child(
+    cfg: &ProcessConfig,
+    interpreter: Option<&str>,
+) -> Result<(tokio::process::Child, JobObject)> {
+    let job = JobObject::new()?;
+
+    let (program, mut full_args): (String, Vec<String>) = match interpreter {
+        Some(interp) if !interp.trim().is_empty() => {
+            let mut v = Vec::with_capacity(1 + cfg.args.len());
+            v.push(cfg.script.clone());
+            v.extend(cfg.args.iter().cloned());
+            (interp.to_string(), v)
+        }
+        _ => (cfg.script.clone(), cfg.args.clone()),
+    };
+
+    // Support Windows `.cmd` / `.bat` scripts seamlessly when invoked directly without an interpreter
+    let (actual_program, actual_args) = if is_batch_script(&program) {
+        let mut cmd_args = Vec::with_capacity(2 + full_args.len());
+        cmd_args.push("/C".to_string());
+        cmd_args.push(program);
+        cmd_args.append(&mut full_args);
+        ("cmd.exe".to_string(), cmd_args)
+    } else {
+        (program, full_args)
+    };
+
+    let mut cmd = Command::new(&actual_program);
+    cmd.args(&actual_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true);
+
+    if !cfg.working_dir.trim().is_empty() {
+        cmd.current_dir(&cfg.working_dir);
+    }
+
+    // Build merged environment map preserving Windows case-insensitive `Path` handling
+    let merged_env = build_child_environment(&cfg.env_vars, interpreter);
+    cmd.env_clear();
+    cmd.envs(merged_env);
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn executable '{}' in working_dir '{}'",
+            actual_program, cfg.working_dir
+        )
+    })?;
+
+    if let Err(err) = job.assign_child(&child) {
+        // Never leave an unassigned orphan process running if Job assignment fails
+        let _ = child.start_kill();
+        return Err(err);
+    }
+
+    Ok((child, job))
+}
+
+fn is_batch_script(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+/// Merges OS environment variables with process-specific `env_vars` and prepends
+/// the interpreter's parent directory to `Path` so child tools (`npm`, `node`, `pip`, etc.)
+/// resolve to the exact NVM / isolated runtime directory.
+fn build_child_environment(
+    custom_env: &HashMap<String, String>,
+    interpreter: Option<&str>,
+) -> HashMap<String, String> {
+    let mut env_map: HashMap<String, String> = env::vars().collect();
+
+    // Locate the existing Path key regardless of casing (`Path`, `PATH`, etc.)
+    let mut path_key = env_map
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| "Path".to_string());
+
+    for (k, v) in custom_env {
+        if k.eq_ignore_ascii_case("PATH") {
+            env_map.remove(&path_key);
+            path_key = k.clone();
+        }
+        env_map.insert(k.clone(), v.clone());
+    }
+
+    if let Some(interp_str) = interpreter {
+        let interp_path = Path::new(interp_str);
+        if let Some(parent) = interp_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let parent_str = parent.to_string_lossy();
+                let current_path = env_map.get(&path_key).cloned().unwrap_or_default();
+                let updated_path = if current_path.is_empty() {
+                    parent_str.into_owned()
+                } else {
+                    format!("{parent_str};{current_path}")
+                };
+                env_map.insert(path_key, updated_path);
+            }
+        }
+    }
+
+    env_map
+}
+
+fn should_attempt_restart(cfg: &ProcessConfig, consecutive_failures: u64) -> bool {
+    if !cfg.auto_restart {
+        return false;
+    }
+    if cfg.max_restarts < 0 {
+        // Negative max_restarts allows unlimited auto-restarts
+        return true;
+    }
+    consecutive_failures <= (cfg.max_restarts as u64)
+}
+
+/// Exponential backoff: `base_delay * 2^(attempt - 1)`, clamped to `[100ms, 5m]`.
+fn compute_backoff_ms(base_delay_ms: i64, attempt: u64) -> u64 {
+    let base = (base_delay_ms.max(100)) as u64;
+    let shift = attempt.saturating_sub(1).min(16) as u32;
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base.saturating_mul(factor).min(MAX_BACKOFF_MS)
+}
+
+/// Sleeps for `delay_ms` or returns `true` immediately if a stop signal arrives.
+async fn wait_or_cancelled(delay_ms: u64, stop_rx: &mut watch::Receiver<bool>) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => *stop_rx.borrow(),
+        _ = stop_rx.changed() => true,
+    }
+}
+
+/// Efficiently reads up to the last `max_lines` lines from a log file by seeking near EOF.
+fn tail_file_lines(path: &Path, max_lines: usize) -> Result<Vec<String>> {
+    if max_lines == 0 || !path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Read up to the last 256 KB (or full file if smaller) for fast dashboard hydration
+    let window: u64 = len.min(256 * 1024);
+    file.seek(SeekFrom::End(-(window as i64)))?;
+
+    let mut buf = Vec::with_capacity(window as usize);
+    file.read_to_end(&mut buf)?;
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+
+    // If we seeked mid-file, drop the potentially partial first line
+    if window < len && !lines.is_empty() {
+        lines.remove(0);
+    }
+
+    if lines.len() > max_lines {
+        let start = lines.len() - max_lines;
+        Ok(lines.split_off(start))
+    } else {
+        Ok(lines)
+    }
+}
