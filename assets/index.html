@@ -54,7 +54,44 @@
             <p class="text-xs text-slate-400">Windows Session 0 Process Manager</p>
           </div>
         </div>
-        <form @submit.prevent="login()" class="space-y-4">
+        <template x-if="authConfig.pass_auth_enabled">
+          <div class="grid grid-cols-2 gap-1 p-1 mb-6 rounded-xl bg-slate-950 border border-slate-800 text-xs font-medium">
+            <button type="button" @click="setLoginMode('pass')"
+                    class="py-2 px-2.5 rounded-lg transition text-center truncate"
+                    :class="loginMode === 'pass' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'">
+              Access Pass (@fellowlis.com)
+            </button>
+            <button type="button" @click="setLoginMode('local')"
+                    class="py-2 px-2.5 rounded-lg transition text-center"
+                    :class="loginMode === 'local' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'">
+              Local Account
+            </button>
+          </div>
+        </template>
+
+        <template x-if="authConfig.pass_auth_enabled && loginMode === 'pass'">
+          <form @submit.prevent="loginWithPass()" class="space-y-4">
+            <div>
+              <label class="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">Signed Access Pass Token</label>
+              <textarea x-model="passForm.pass_token" rows="4" required
+                        placeholder="Paste your Ed25519 signed Access Pass JWT (@fellowlis.com)..."
+                        class="w-full rounded-lg bg-slate-950 border border-slate-800 px-3.5 py-2.5 text-xs font-mono text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 resize-none"></textarea>
+              <p class="mt-1.5 text-[11px] text-slate-500">
+                Verified offline via Ed25519 SPKI key. Actions are audited under your <code class="text-slate-300">@fellowlis.com</code> identity.
+              </p>
+            </div>
+            <div x-show="loginError" class="rounded-lg bg-rose-950/70 border border-rose-800/70 px-3.5 py-2.5 text-xs text-rose-300" x-text="loginError"></div>
+            <button type="submit" :disabled="loginLoading"
+                    class="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium py-2.5 text-sm transition flex items-center justify-center gap-2">
+              <span x-show="!loginLoading">Sign In with Pass</span>
+              <span x-show="loginLoading">Verifying Pass...</span>
+            </button>
+          </form>
+        </template>
+
+        <template x-if="!authConfig.pass_auth_enabled || loginMode === 'local'">
+          <div>
+            <form @submit.prevent="login()" class="space-y-4">
           <div>
             <label class="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">Username</label>
             <input type="text" x-model="loginForm.username" required autocomplete="username" placeholder="admin"
@@ -72,9 +109,11 @@
             <span x-show="loginLoading">Authenticating...</span>
           </button>
         </form>
-        <p class="mt-6 text-center text-xs text-slate-500">
-          Default credentials: <code class="text-slate-300">admin</code> / <code class="text-slate-300">admin123</code>
-        </p>
+            <p class="mt-6 text-center text-xs text-slate-500">
+              Default credentials: <code class="text-slate-300">admin</code> / <code class="text-slate-300">admin123</code>
+            </p>
+          </div>
+        </template>
       </div>
     </div>
   </template>
@@ -115,6 +154,13 @@
                         class="px-3 py-1.5 rounded-lg text-sm font-medium transition"
                         :class="activeTab === 'users' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'">
                   Users
+                </button>
+              </template>
+              <template x-if="isAdmin">
+                <button @click="switchTab('settings')"
+                        class="px-3 py-1.5 rounded-lg text-sm font-medium transition"
+                        :class="activeTab === 'settings' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'">
+                  Settings
                 </button>
               </template>
             </nav>
@@ -158,6 +204,12 @@
 
             <div class="hidden sm:flex items-center gap-2 text-xs">
               <span class="text-slate-300 font-medium" x-text="user.username"></span>
+              <template x-if="isPassSession">
+                <span class="px-1.5 py-0.5 rounded-md font-medium text-[10px] bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                      title="Authenticated via Offline Central Access Pass (Ed25519)">
+                  SSO Pass
+                </span>
+              </template>
               <span class="px-2 py-0.5 rounded-md font-semibold uppercase tracking-wide text-[10px]"
                     :class="{
                       'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30': user.role === 'Admin',
@@ -262,20 +314,30 @@
                         <div class="text-xs text-slate-500 font-mono truncate max-w-xs" :title="proc.script" x-text="proc.script"></div>
                       </td>
                       <td class="px-4 py-3">
-                        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border"
-                              :class="{
-                                'bg-emerald-500/15 text-emerald-400 border-emerald-500/30': proc.status === 'ONLINE',
-                                'bg-slate-700/40 text-slate-300 border-slate-600/50': proc.status === 'STOPPED',
-                                'bg-rose-500/15 text-rose-400 border-rose-500/30': proc.status === 'ERRORED'
-                              }">
-                          <span class="w-1.5 h-1.5 rounded-full"
+                        <div class="flex flex-col items-start gap-1">
+                          <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border"
+                                :title="proc.status === 'STOPPED' || proc.desired_state === 'stopped' ? 'Stopped — will not auto-start on reboot or service restart until started again' : (proc.status === 'ONLINE' ? 'Running inside Session 0 Windows Job Object' : 'Process crashed or failed to spawn')"
                                 :class="{
-                                  'bg-emerald-400': proc.status === 'ONLINE',
-                                  'bg-slate-400': proc.status === 'STOPPED',
-                                  'bg-rose-400': proc.status === 'ERRORED'
-                                }"></span>
-                          <span x-text="proc.status"></span>
-                        </span>
+                                  'bg-emerald-500/15 text-emerald-400 border-emerald-500/30': proc.status === 'ONLINE',
+                                  'bg-slate-700/40 text-slate-300 border-slate-600/50': proc.status === 'STOPPED',
+                                  'bg-rose-500/15 text-rose-400 border-rose-500/30': proc.status === 'ERRORED'
+                                }">
+                            <span class="w-1.5 h-1.5 rounded-full"
+                                  :class="{
+                                    'bg-emerald-400': proc.status === 'ONLINE',
+                                    'bg-slate-400': proc.status === 'STOPPED',
+                                    'bg-rose-400': proc.status === 'ERRORED'
+                                  }"></span>
+                            <span x-text="proc.status === 'STOPPED' ? 'Stopped' : proc.status"></span>
+                          </span>
+                          <template x-if="proc.status === 'STOPPED' || proc.desired_state === 'stopped'">
+                            <span class="inline-flex items-center gap-1 text-[10px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded px-1.5 py-0.5 cursor-help"
+                                  title="Manually stopped (desired_state = stopped). Will remain stopped across Windows reboots and WinPM service restarts until explicitly started.">
+                              <span>&#x23F8;</span>
+                              <span>Stays stopped on reboot</span>
+                            </span>
+                          </template>
+                        </div>
                       </td>
                       <td class="px-4 py-3">
                         <span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono bg-slate-950 border border-slate-800 text-indigo-300 max-w-[180px] truncate"
@@ -539,6 +601,51 @@
                 </template>
               </tbody>
             </table>
+          </div>
+        </section>
+        <section x-show="activeTab === 'settings' && isAdmin" class="max-w-3xl space-y-6">
+          <div>
+            <h2 class="text-base font-semibold text-white">Runtime &amp; Authentication Settings</h2>
+            <p class="text-xs text-slate-400 mt-1">Changes take effect immediately in SQLite without restarting the WinPM Windows Service.</p>
+          </div>
+          <div class="bg-slate-900 border border-slate-800 rounded-xl divide-y divide-slate-800">
+            <div class="p-5 flex items-center justify-between gap-6">
+              <div>
+                <div class="flex items-center gap-2">
+                  <h3 class="text-sm font-semibold text-white">Enable Access Pass (@fellowlis.com)</h3>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide border"
+                        :class="settingsForm.pass_auth_enabled ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'"
+                        x-text="settingsForm.pass_auth_enabled ? 'Enabled' : 'Disabled'"></span>
+                </div>
+                <p class="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Allow engineers to sign in offline using short-lived Ed25519 signed Central Access Pass tokens (<code class="text-slate-300">iss: winpm-central-auth</code>) and record their exact <code class="text-slate-300">@fellowlis.com</code> email in audit logs.
+                </p>
+              </div>
+              <button type="button" role="switch" :aria-checked="settingsForm.pass_auth_enabled" :disabled="settingsSaving"
+                      @click="togglePassAuthSetting()"
+                      class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 focus:ring-offset-slate-900 disabled:opacity-50"
+                      :class="settingsForm.pass_auth_enabled ? 'bg-indigo-600' : 'bg-slate-700'">
+                <span class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                      :class="settingsForm.pass_auth_enabled ? 'translate-x-5' : 'translate-x-0'"></span>
+              </button>
+            </div>
+            <form @submit.prevent="saveGlobalSettings()" class="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 class="text-sm font-semibold text-white">Global Daily Log Retention (Days)</h3>
+                <p class="text-xs text-slate-400 mt-1">
+                  Default number of days (1&ndash;365) to retain rotated <code class="text-slate-300">&lt;process&gt;-YYYY-MM-DD.log</code> files when no per-process override is set.
+                </p>
+              </div>
+              <div class="flex items-center gap-2.5 shrink-0">
+                <input type="number" min="1" max="365" x-model.number="settingsForm.log_retention_days"
+                       class="w-24 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm font-mono text-center text-white focus:border-indigo-500 focus:outline-none" />
+                <button type="submit" :disabled="settingsSaving"
+                        class="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white transition">
+                  <span x-show="!settingsSaving">Save Retention</span>
+                  <span x-show="settingsSaving">Saving...</span>
+                </button>
+              </div>
+            </form>
           </div>
         </section>
       </main>

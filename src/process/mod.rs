@@ -19,7 +19,10 @@ use tokio::sync::{broadcast, watch, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::db::{Database, NewProcessConfig, ProcessConfig, DEFAULT_LOG_RETENTION_DAYS};
+use crate::db::{
+    Database, NewProcessConfig, ProcessConfig, DEFAULT_LOG_RETENTION_DAYS, DESIRED_STATE_RUNNING,
+    DESIRED_STATE_STOPPED,
+};
 use crate::process::job::JobObject;
 
 pub const DEFAULT_LOG_DIR: &str = r"C:\ProgramData\WinPM\logs";
@@ -66,6 +69,7 @@ pub struct ProcessSnapshot {
     pub working_dir: String,
     pub env_vars: HashMap<String, String>,
     pub auto_start: bool,
+    pub desired_state: String,
     pub auto_restart: bool,
     pub restart_delay_ms: i64,
     pub max_restarts: i64,
@@ -374,6 +378,7 @@ impl ManagedEntry {
             working_dir: cfg.working_dir,
             env_vars: cfg.env_vars,
             auto_start: cfg.auto_start,
+            desired_state: cfg.desired_state,
             auto_restart: cfg.auto_restart,
             restart_delay_ms: cfg.restart_delay_ms,
             max_restarts: cfg.max_restarts,
@@ -425,7 +430,7 @@ impl ProcessManager {
 
         for cfg in stored {
             let id = cfg.id;
-            let should_start = cfg.auto_start;
+            let should_start = cfg.auto_start && cfg.desired_state.eq_ignore_ascii_case(DESIRED_STATE_RUNNING);
             let entry = Arc::new(ManagedEntry::new(
                 cfg,
                 &log_dir,
@@ -456,7 +461,7 @@ impl ProcessManager {
         manager.spawn_retention_cleanup_worker(background_shutdown_rx);
 
         for id in autostart_ids {
-            if let Err(err) = manager.start_process(id).await {
+            if let Err(err) = manager.start_process_internal(id, false).await {
                 error!("Failed auto-starting process {id}: {err}");
             }
         }
@@ -471,9 +476,16 @@ impl ProcessManager {
         input: NewProcessConfig,
         start_immediately: bool,
     ) -> Result<ProcessSnapshot> {
-        let should_start = start_immediately || input.auto_start;
+        let initial_desired = if start_immediately {
+            DESIRED_STATE_RUNNING
+        } else {
+            DESIRED_STATE_STOPPED
+        };
         let has_custom_retention = input.log_retention_days.is_some();
-        let created = self.db.create_process(input).await?;
+        let created = self
+            .db
+            .create_process_with_desired_state(input, initial_desired)
+            .await?;
         let id = created.id;
 
         let entry = Arc::new(ManagedEntry::new(
@@ -487,8 +499,8 @@ impl ProcessManager {
             self.cleanup_notify.notify_one();
         }
 
-        if should_start {
-            self.start_process(id).await?;
+        if start_immediately {
+            self.start_process_internal(id, false).await?;
         }
 
         Ok(entry.snapshot().await)
@@ -505,7 +517,7 @@ impl ProcessManager {
         let was_online = entry.metrics.read().await.status == ProcessStatus::Online;
 
         if was_online {
-            self.stop_process(id).await?;
+            self.stop_process_internal(id, false).await?;
         }
 
         let updated = self.db.update_process(id, input).await?;
@@ -533,7 +545,7 @@ impl ProcessManager {
         }
 
         if was_online {
-            self.start_process(id).await?;
+            self.start_process_internal(id, false).await?;
         }
 
         Ok(entry.snapshot().await)
@@ -541,15 +553,30 @@ impl ProcessManager {
 
     /// Stops a process (if running) and deletes it from SQLite and memory.
     pub async fn delete_process(&self, id: i64) -> Result<()> {
-        let _ = self.stop_process(id).await;
+        let _ = self.stop_process_internal(id, false).await;
         self.entries.write().await.remove(&id);
         self.db.delete_process(id).await?;
         Ok(())
     }
 
-    /// Starts a process and launches its crash-watching supervisor loop.
+    /// Starts a process, persists `desired_state = 'running'`, and launches its supervisor loop.
     pub async fn start_process(&self, id: i64) -> Result<ProcessSnapshot> {
+        self.start_process_internal(id, true).await
+    }
+
+    async fn start_process_internal(
+        &self,
+        id: i64,
+        persist_desired_state: bool,
+    ) -> Result<ProcessSnapshot> {
         let entry = self.get_entry(id).await?;
+
+        if persist_desired_state {
+            self.db
+                .update_process_desired_state(id, DESIRED_STATE_RUNNING)
+                .await?;
+            entry.config.write().await.desired_state = DESIRED_STATE_RUNNING.to_string();
+        }
 
         {
             let existing_handle = entry.supervisor_handle.read().await;
@@ -581,9 +608,24 @@ impl ProcessManager {
         Ok(entry.snapshot().await)
     }
 
-    /// Gracefully cancels the supervisor loop and terminates the process's Windows Job Object tree.
+    /// Gracefully cancels the supervisor loop, persists `desired_state = 'stopped'`, and terminates its Job Object tree.
     pub async fn stop_process(&self, id: i64) -> Result<ProcessSnapshot> {
+        self.stop_process_internal(id, true).await
+    }
+
+    async fn stop_process_internal(
+        &self,
+        id: i64,
+        persist_desired_state: bool,
+    ) -> Result<ProcessSnapshot> {
         let entry = self.get_entry(id).await?;
+
+        if persist_desired_state {
+            self.db
+                .update_process_desired_state(id, DESIRED_STATE_STOPPED)
+                .await?;
+            entry.config.write().await.desired_state = DESIRED_STATE_STOPPED.to_string();
+        }
 
         if let Some(stop_tx) = entry.supervisor_stop_tx.write().await.take() {
             let _ = stop_tx.send(true);
@@ -607,8 +649,8 @@ impl ProcessManager {
 
     /// Stops and immediately starts a process, resetting its crash restart count.
     pub async fn restart_process(&self, id: i64) -> Result<ProcessSnapshot> {
-        self.stop_process(id).await?;
-        self.start_process(id).await
+        self.stop_process_internal(id, false).await?;
+        self.start_process_internal(id, true).await
     }
 
     /// Lists snapshots of all configured processes sorted by ID.
@@ -864,7 +906,7 @@ impl ProcessManager {
 
         let ids: Vec<i64> = self.entries.read().await.keys().copied().collect();
         for id in ids {
-            if let Err(err) = self.stop_process(id).await {
+            if let Err(err) = self.stop_process_internal(id, false).await {
                 warn!("Error stopping process {id} during shutdown: {err}");
             }
         }

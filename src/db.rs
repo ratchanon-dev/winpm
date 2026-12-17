@@ -16,7 +16,12 @@ use thiserror::Error;
 pub const DEFAULT_DB_DIR: &str = r"C:\ProgramData\WinPM";
 pub const DEFAULT_DB_PATH: &str = r"C:\ProgramData\WinPM\winpm.db";
 pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 10;
+pub const DEFAULT_PASS_AUTH_ENABLED: bool = true;
 const SETTING_LOG_RETENTION_DAYS: &str = "log_retention_days";
+const SETTING_PASS_AUTH_ENABLED: &str = "pass_auth_enabled";
+
+pub const DESIRED_STATE_RUNNING: &str = "running";
+pub const DESIRED_STATE_STOPPED: &str = "stopped";
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -95,12 +100,14 @@ impl FromStr for Role {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub log_retention_days: i64,
+    pub pass_auth_enabled: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+            pass_auth_enabled: DEFAULT_PASS_AUTH_ENABLED,
         }
     }
 }
@@ -115,6 +122,7 @@ pub struct ProcessConfig {
     pub working_dir: String,
     pub env_vars: HashMap<String, String>,
     pub auto_start: bool,
+    pub desired_state: String,
     pub auto_restart: bool,
     pub restart_delay_ms: i64,
     pub max_restarts: i64,
@@ -155,6 +163,30 @@ fn default_restart_delay() -> i64 {
 }
 fn default_max_restarts() -> i64 {
     10
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_setting_bool(raw: &str, default_val: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => default_val,
+    }
+}
+
+pub fn normalize_desired_state(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case(DESIRED_STATE_STOPPED) {
+        DESIRED_STATE_STOPPED
+    } else {
+        DESIRED_STATE_RUNNING
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +301,7 @@ impl Database {
                 working_dir        TEXT NOT NULL,
                 env_vars           TEXT NOT NULL DEFAULT '{}',
                 auto_start         INTEGER NOT NULL DEFAULT 1,
+                desired_state      TEXT NOT NULL DEFAULT 'running',
                 auto_restart       INTEGER NOT NULL DEFAULT 1,
                 restart_delay_ms   INTEGER NOT NULL DEFAULT 2000,
                 max_restarts       INTEGER NOT NULL DEFAULT 10,
@@ -310,17 +343,32 @@ impl Database {
         )?;
 
         // Idempotent migration for existing `winpm.db` files created before `log_retention_days`
-        let has_retention_col = {
+        let existing_cols = {
             let mut stmt = conn.prepare("PRAGMA table_info(processes)")?;
             let cols = stmt
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            cols.iter().any(|c| c.eq_ignore_ascii_case("log_retention_days"))
+            cols
         };
+
+        let has_retention_col = existing_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("log_retention_days"));
 
         if !has_retention_col {
             conn.execute(
                 "ALTER TABLE processes ADD COLUMN log_retention_days INTEGER",
+                [],
+            )?;
+        }
+
+        let has_desired_state_col = existing_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("desired_state"));
+
+        if !has_desired_state_col {
+            conn.execute(
+                "ALTER TABLE processes ADD COLUMN desired_state TEXT NOT NULL DEFAULT 'running'",
                 [],
             )?;
         }
@@ -331,6 +379,20 @@ impl Database {
             params![
                 SETTING_LOG_RETENTION_DAYS,
                 DEFAULT_LOG_RETENTION_DAYS.to_string()
+            ],
+        )?;
+
+        // Seed initial `pass_auth_enabled` setting (respecting `WINPM_PASS_AUTH_ENABLED` if not yet present in SQLite)
+        let initial_pass_auth = std::env::var("WINPM_PASS_AUTH_ENABLED")
+            .ok()
+            .and_then(|v| parse_env_bool(&v))
+            .unwrap_or(DEFAULT_PASS_AUTH_ENABLED);
+
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![
+                SETTING_PASS_AUTH_ENABLED,
+                if initial_pass_auth { "true" } else { "false" }
             ],
         )?;
 
@@ -391,47 +453,87 @@ impl Database {
     // CRUD: Global Settings
     // ========================================================================
 
+    fn read_settings_sync(conn: &Connection) -> DbResult<AppSettings> {
+        let raw_days: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_LOG_RETENTION_DAYS],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let days = raw_days
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|d| (1..=365).contains(d))
+            .unwrap_or(DEFAULT_LOG_RETENTION_DAYS);
+
+        let raw_pass_auth: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_PASS_AUTH_ENABLED],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let pass_auth_enabled = raw_pass_auth
+            .map(|v| parse_setting_bool(&v, DEFAULT_PASS_AUTH_ENABLED))
+            .unwrap_or(DEFAULT_PASS_AUTH_ENABLED);
+
+        Ok(AppSettings {
+            log_retention_days: days,
+            pass_auth_enabled,
+        })
+    }
+
     pub async fn get_settings(&self) -> DbResult<AppSettings> {
-        self.execute_blocking(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM settings WHERE key = ?1",
-                    params![SETTING_LOG_RETENTION_DAYS],
-                    |row| row.get(0),
-                )
-                .optional()?;
+        self.execute_blocking(Self::read_settings_sync).await
+    }
 
-            let days = raw
-                .and_then(|v| v.parse::<i64>().ok())
-                .filter(|d| (1..=365).contains(d))
-                .unwrap_or(DEFAULT_LOG_RETENTION_DAYS);
+    pub async fn is_pass_auth_enabled(&self) -> DbResult<bool> {
+        let settings = self.get_settings().await?;
+        Ok(settings.pass_auth_enabled)
+    }
 
-            Ok(AppSettings {
-                log_retention_days: days,
-            })
+    pub async fn update_settings(
+        &self,
+        days: Option<i64>,
+        pass_auth_enabled: Option<bool>,
+    ) -> DbResult<AppSettings> {
+        if let Some(d) = days {
+            if !(1..=365).contains(&d) {
+                return Err(DbError::Validation(
+                    "log_retention_days must be between 1 and 365".to_string(),
+                ));
+            }
+        }
+
+        self.execute_blocking(move |conn| {
+            if let Some(d) = days {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SETTING_LOG_RETENTION_DAYS, d.to_string()],
+                )?;
+            }
+
+            if let Some(enabled) = pass_auth_enabled {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![
+                        SETTING_PASS_AUTH_ENABLED,
+                        if enabled { "true" } else { "false" }
+                    ],
+                )?;
+            }
+
+            Self::read_settings_sync(conn)
         })
         .await
     }
 
     pub async fn update_log_retention_days(&self, days: i64) -> DbResult<AppSettings> {
-        if !(1..=365).contains(&days) {
-            return Err(DbError::Validation(
-                "log_retention_days must be between 1 and 365".to_string(),
-            ));
-        }
-
-        self.execute_blocking(move |conn| {
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![SETTING_LOG_RETENTION_DAYS, days.to_string()],
-            )?;
-
-            Ok(AppSettings {
-                log_retention_days: days,
-            })
-        })
-        .await
+        self.update_settings(Some(days), None).await
     }
 
     // ========================================================================
@@ -453,6 +555,13 @@ impl Database {
         let env_vars: HashMap<String, String> =
             serde_json::from_str(&env_raw).unwrap_or_default();
 
+        let raw_desired: Option<String> = row.get("desired_state").ok();
+        let desired_state = raw_desired
+            .as_deref()
+            .map(normalize_desired_state)
+            .unwrap_or(DESIRED_STATE_RUNNING)
+            .to_string();
+
         Ok(ProcessConfig {
             id: row.get("id")?,
             name: row.get("name")?,
@@ -462,6 +571,7 @@ impl Database {
             working_dir: row.get("working_dir")?,
             env_vars,
             auto_start: row.get::<_, i64>("auto_start")? != 0,
+            desired_state,
             auto_restart: row.get::<_, i64>("auto_restart")? != 0,
             restart_delay_ms: row.get("restart_delay_ms")?,
             max_restarts: row.get("max_restarts")?,
@@ -472,6 +582,20 @@ impl Database {
     }
 
     pub async fn create_process(&self, input: NewProcessConfig) -> DbResult<ProcessConfig> {
+        let initial_state = if input.auto_start {
+            DESIRED_STATE_RUNNING
+        } else {
+            DESIRED_STATE_STOPPED
+        };
+        self.create_process_with_desired_state(input, initial_state)
+            .await
+    }
+
+    pub async fn create_process_with_desired_state(
+        &self,
+        input: NewProcessConfig,
+        desired_state: &str,
+    ) -> DbResult<ProcessConfig> {
         if let Some(days) = input.log_retention_days {
             if !(1..=365).contains(&days) {
                 return Err(DbError::Validation(
@@ -479,6 +603,8 @@ impl Database {
                 ));
             }
         }
+
+        let normalized_state = normalize_desired_state(desired_state).to_string();
 
         self.execute_blocking(move |conn| {
             let args_json = serde_json::to_string(&input.args)?;
@@ -488,9 +614,9 @@ impl Database {
             conn.execute(
                 "INSERT INTO processes (
                     name, interpreter, script, args, working_dir, env_vars,
-                    auto_start, auto_restart, restart_delay_ms, max_restarts,
+                    auto_start, desired_state, auto_restart, restart_delay_ms, max_restarts,
                     log_timestamps, log_retention_days, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     input.name,
                     input.interpreter,
@@ -499,6 +625,7 @@ impl Database {
                     input.working_dir,
                     env_json,
                     i64::from(input.auto_start),
+                    normalized_state,
                     i64::from(input.auto_restart),
                     input.restart_delay_ms,
                     input.max_restarts,
@@ -520,6 +647,25 @@ impl Database {
         .await
     }
 
+    pub async fn update_process_desired_state(
+        &self,
+        id: i64,
+        desired_state: &str,
+    ) -> DbResult<()> {
+        let normalized = normalize_desired_state(desired_state).to_string();
+        self.execute_blocking(move |conn| {
+            let affected = conn.execute(
+                "UPDATE processes SET desired_state = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )?;
+            if affected == 0 {
+                return Err(DbError::NotFound(format!("Process ID {id}")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn list_processes(&self) -> DbResult<Vec<ProcessConfig>> {
         self.execute_blocking(|conn| {
             let mut stmt = conn.prepare("SELECT * FROM processes ORDER BY id ASC")?;
@@ -534,7 +680,7 @@ impl Database {
     pub async fn list_autostart_processes(&self) -> DbResult<Vec<ProcessConfig>> {
         self.execute_blocking(|conn| {
             let mut stmt =
-                conn.prepare("SELECT * FROM processes WHERE auto_start = 1 ORDER BY id ASC")?;
+                conn.prepare("SELECT * FROM processes WHERE auto_start = 1 AND desired_state = 'running' ORDER BY id ASC")?;
             let rows = stmt
                 .query_map([], Self::map_process_row)?
                 .collect::<Result<Vec<_>, _>>()?;

@@ -24,6 +24,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
+use crate::auth::{PassVerifier, MAX_PASS_SESSION_SECS};
 use crate::db::{
     AppSettings, AuditLog, Database, DbError, NewProcessConfig, NewRuntime, Role, Runtime, User,
 };
@@ -48,15 +49,18 @@ pub struct AppState {
     pub db: Database,
     pub pm: ProcessManager,
     pub jwt_secret: Arc<Vec<u8>>,
+    pub pass_verifier: Arc<PassVerifier>,
 }
 
 impl AppState {
     pub fn new(db: Database, pm: ProcessManager) -> Self {
         let secret = load_or_create_jwt_secret();
+        let pass_verifier = PassVerifier::load_on_startup();
         Self {
             db,
             pm,
             jwt_secret: Arc::new(secret),
+            pass_verifier: Arc::new(pass_verifier),
         }
     }
 }
@@ -288,7 +292,9 @@ pub fn build_router(state: AppState) -> Router {
 
     let api_routes = Router::new()
         // Auth
+        .route("/auth/config", get(auth_config_handler))
         .route("/login", post(login_handler))
+        .route("/login/pass", post(login_pass_handler))
         .route("/me", get(me_handler))
         // Global Settings (Log Retention)
         .route(
@@ -392,10 +398,25 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
 // 1. Auth & Global Settings Endpoints
 // ============================================================================
 
+#[derive(Debug, Serialize)]
+pub struct AuthConfigResponse {
+    pub pass_auth_enabled: bool,
+}
+
+async fn auth_config_handler(State(state): State<AppState>) -> ApiResult<Json<AuthConfigResponse>> {
+    let pass_auth_enabled = state.db.is_pass_auth_enabled().await?;
+    Ok(Json(AuthConfigResponse { pass_auth_enabled }))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginPassRequest {
+    pub pass_token: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -458,6 +479,72 @@ async fn login_handler(
     }))
 }
 
+async fn login_pass_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<LoginPassRequest>,
+) -> ApiResult<Json<LoginResponse>> {
+    let pass_enabled = state.db.is_pass_auth_enabled().await?;
+    if !pass_enabled {
+        return Err(ApiError::forbidden(
+            "Access Pass authentication is disabled",
+        ));
+    }
+
+    if payload.pass_token.trim().is_empty() {
+        return Err(ApiError::bad_request("pass_token is required"));
+    }
+
+    let verified = state
+        .pass_verifier
+        .verify_pass_token(&payload.pass_token)
+        .map_err(ApiError::unauthorized)?;
+
+    let now_ts = Utc::now().timestamp().max(0) as usize;
+    let max_exp = now_ts.saturating_add(MAX_PASS_SESSION_SECS);
+    let session_exp = if verified.exp > now_ts {
+        verified.exp.min(max_exp)
+    } else {
+        now_ts.saturating_add(60).min(max_exp)
+    };
+
+    let claims = Claims {
+        sub: verified.email.clone(),
+        uid: 0,
+        role: verified.role,
+        exp: session_exp,
+        iat: now_ts,
+    };
+
+    let token = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(&state.jwt_secret),
+    )
+    .map_err(|e| ApiError::internal(format!("Failed signing session JWT: {e}")))?;
+
+    let _ = state
+        .db
+        .record_audit_log(
+            &verified.email,
+            "LOGIN_PASS",
+            None,
+            Some(format!(
+                "Authenticated via Offline Central Access Pass (role={}, key_source={}, expires_at={})",
+                verified.role.as_str(),
+                state.pass_verifier.key_source(),
+                session_exp
+            )),
+        )
+        .await;
+
+    Ok(Json(LoginResponse {
+        token,
+        username: verified.email,
+        role: verified.role,
+        expires_at: session_exp,
+    }))
+}
+
 async fn me_handler(AuthUser(claims): AuthUser) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "id": claims.uid,
@@ -477,7 +564,8 @@ async fn get_settings_handler(
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateSettingsRequest {
-    pub log_retention_days: i64,
+    pub log_retention_days: Option<i64>,
+    pub pass_auth_enabled: Option<bool>,
 }
 
 async fn update_settings_handler(
@@ -487,18 +575,30 @@ async fn update_settings_handler(
 ) -> ApiResult<Json<Value>> {
     claims.require_admin()?;
 
-    if !(1..=365).contains(&req.log_retention_days) {
+    if req.log_retention_days.is_none() && req.pass_auth_enabled.is_none() {
         return Err(ApiError::bad_request(
-            "log_retention_days must be an integer between 1 and 365",
+            "At least one setting (log_retention_days or pass_auth_enabled) must be provided",
         ));
+    }
+
+    if let Some(days) = req.log_retention_days {
+        if !(1..=365).contains(&days) {
+            return Err(ApiError::bad_request(
+                "log_retention_days must be an integer between 1 and 365",
+            ));
+        }
     }
 
     let updated = state
         .db
-        .update_log_retention_days(req.log_retention_days)
+        .update_settings(req.log_retention_days, req.pass_auth_enabled)
         .await?;
 
-    let pruned_files = state.pm.cleanup_expired_logs().await.unwrap_or(0);
+    let pruned_files = if req.log_retention_days.is_some() {
+        state.pm.cleanup_expired_logs().await.unwrap_or(0)
+    } else {
+        0
+    };
 
     let _ = state
         .db
@@ -507,14 +607,15 @@ async fn update_settings_handler(
             "SETTINGS_UPDATE",
             None,
             Some(format!(
-                "Updated global log_retention_days to {} (pruned {} expired log files)",
-                updated.log_retention_days, pruned_files
+                "Updated global settings: log_retention_days={}, pass_auth_enabled={} (pruned {} expired log files)",
+                updated.log_retention_days, updated.pass_auth_enabled, pruned_files
             )),
         )
         .await;
 
     Ok(Json(json!({
         "log_retention_days": updated.log_retention_days,
+        "pass_auth_enabled": updated.pass_auth_enabled,
         "pruned_files": pruned_files
     })))
 }
@@ -1140,6 +1241,7 @@ pub struct EcosystemAppExport {
     pub env: HashMap<String, String>,
     pub env_vars: HashMap<String, String>,
     pub auto_start: bool,
+    pub desired_state: String,
     pub autorestart: bool,
     pub restart_delay: i64,
     pub max_restarts: i64,
@@ -1166,6 +1268,7 @@ async fn export_ecosystem_handler(
             env: p.env_vars.clone(),
             env_vars: p.env_vars,
             auto_start: p.auto_start,
+            desired_state: p.desired_state,
             autorestart: p.auto_restart,
             restart_delay: p.restart_delay_ms,
             max_restarts: p.max_restarts,

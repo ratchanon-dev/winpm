@@ -19,7 +19,7 @@ flowchart TB
     end
 
     subgraph WinPM["WinPM Service (Windows Session 0 - LocalSystem)"]
-        API["Axum HTTP & WebSocket Server<br/>(Default Port: 9876 | JWT + RBAC)"]
+        API["Axum HTTP & WebSocket Server<br/>(Default Port: 9876 | JWT + Ed25519 Access Pass + RBAC)"]
         Migrator["PM2 Auto-Migration Engine<br/>(dump.pm2 Scanner & Runtime Matcher)"]
         LogMgr["Daily Log Writer & Retention Worker<br/>(Midnight Rollover | Default: 10 Days)"]
         PM["Process Supervisor & Crash Recovery"]
@@ -28,6 +28,7 @@ flowchart TB
     subgraph Storage["Persistent State (C:\ProgramData\WinPM)"]
         DB[("SQLite (winpm.db)<br/>Processes, Runtimes, Settings, Users, Audit")]
         Logs[("Daily Logs<br/>&lt;name&gt;-YYYY-MM-DD.log")]
+        PubKey["pass_public.pem<br/>(Optional Ed25519 Key Override)"]
     end
 
     subgraph Jobs["Windows Kernel Job Objects (KILL_ON_JOB_CLOSE)"]
@@ -60,6 +61,15 @@ flowchart TB
   * **`Admin`**: Full system access, global log retention policy management, and user account management.
   * **`Operator`**: Create, edit, start, stop, restart, and delete processes; manage runtimes/NVM; run PM2 migrations and ecosystem imports.
   * **`Viewer`**: Read-only access to live metrics, real-time and historical daily logs, runtimes, audit logs, and ecosystem exports.
+* **Offline Central Access Pass Authentication (Ed25519 SSO):**
+  * Allows engineers to sign in offline using short-lived Ed25519 (`EdDSA`) signed JWTs (`iss: winpm-central-auth`, `exp` validated with 120s leeway, roles: `Admin` / `Operator` / `Viewer`).
+  * Loads the Ed25519 SPKI public key on startup in priority order: `C:\ProgramData\WinPM\pass_public.pem` → environment variable `WINPM_PASS_PUBLIC_KEY` → built-in `DEFAULT_PASS_PUBLIC_KEY`.
+  * Issues a local WinPM session JWT (`id: 0`, `username: <email>`) capped at **9 hours** (or remaining pass lifetime) and logs `LOGIN_PASS` plus every subsequent action under the engineer's exact `@fellowlis.com` email.
+  * Can be toggled at runtime via the Admin **Settings** tab (`PUT /api/settings`) without restarting the Windows Service; displays an **`SSO Pass`** badge in the top header bar.
+* **Persistent Process Desired State (Respect Manual Stop Across Reboots):**
+  * Tracks a `desired_state` column (`'running'` / `'stopped'`) in SQLite (`winpm.db`) with an automatic, idempotent schema migration for existing databases.
+  * **Start** / **Restart** persists `desired_state = 'running'`; **Stop** persists `desired_state = 'stopped'`.
+  * On daemon/service boot, WinPM only auto-starts processes where **`auto_start == true` AND `desired_state == 'running'`**, keeping manually stopped services stopped across reboots and service restarts with a visual **"Stays stopped on reboot"** indicator in the Web UI.
 * **Immutable Audit Logging:** Records every login, settings update, PM2 migration, process lifecycle action, runtime registration, and user mutation in SQLite (`C:\ProgramData\WinPM\winpm.db`).
 * **Daily Log Rotation & Configurable Retention:**
   * Writes per-process daily log files under `C:\ProgramData\WinPM\logs\<process-name>-YYYY-MM-DD.log` with optional `[YYYY-MM-DD HH:MM:SS]` (`--time` / `log_timestamps`) prefixing.
@@ -165,6 +175,7 @@ C:\ProgramData\WinPM\
 ├── winpm.db-wal                     # SQLite Write-Ahead Log
 ├── winpm.db-shm                     # SQLite Shared Memory index
 ├── jwt.secret                       # Auto-generated 256-bit JWT signing key
+├── pass_public.pem                  # Optional Ed25519 SPKI public key for Access Pass SSO
 ├── service.log                      # Session 0 service lifecycle diagnostics
 └── logs\                            # Per-process daily rotating logs
     ├── api-gateway-2026-12-13.log   # Today's active log file
@@ -174,24 +185,36 @@ C:\ProgramData\WinPM\
 
 ---
 
+## 4.1 Environment Variables & Runtime Toggle
+
+| Variable | Values | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `WINPM_JWT_SECRET` | String (≥ 32 bytes) | `C:\ProgramData\WinPM\jwt.secret` | Overrides the local HMAC secret used to sign WinPM session JWTs. |
+| `WINPM_PASS_PUBLIC_KEY` | Ed25519 SPKI PEM | Built-in `DEFAULT_PASS_PUBLIC_KEY` | Used if `C:\ProgramData\WinPM\pass_public.pem` is not present. |
+| `WINPM_PASS_AUTH_ENABLED` | `true`/`1` or `false`/`0` | `true` | Initial seed value for `pass_auth_enabled` in SQLite when not yet configured. |
+
+---
+
 ## 5. REST & WebSocket API Reference
 
-All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: Bearer <token>` (or `?token=<jwt>` for WebSocket upgrades and `.log` downloads).
+All endpoints under `/api/*` (except `GET /api/auth/config`, `POST /api/login`, and `POST /api/login/pass`) require `Authorization: Bearer <token>` (or `?token=<jwt>` for WebSocket upgrades and `.log` downloads).
 
 | Category | Method | Endpoint | Min Role | Description |
 | :--- | :--- | :--- | :--- | :--- |
+| **Auth** | `GET` | `/api/auth/config` | Public | Returns `{ "pass_auth_enabled": true|false }` to configure the login screen. |
 | **Auth** | `POST` | `/api/login` | Public | Authenticates username & password; returns a signed 24h JWT. |
+| **Auth** | `POST` | `/api/login/pass` | Public | Verifies an Ed25519 Access Pass JWT (`pass_token`), returns a session JWT (max 9h), and logs `LOGIN_PASS` (`403` if disabled). |
 | **Auth** | `GET` | `/api/me` | Viewer | Returns the authenticated user's `id`, `username`, `role`, and `expires_at`. |
-| **Settings** | `GET` | `/api/settings` | Viewer | Retrieves global configuration (`log_retention_days`, default `10`). |
-| **Settings** | `PUT` | `/api/settings` | Admin | Updates `log_retention_days` (`1–365`) and immediately prunes expired daily logs. |
+| **Settings** | `GET` | `/api/settings` | Viewer | Retrieves global configuration (`log_retention_days`, `pass_auth_enabled`). |
+| **Settings** | `PUT` | `/api/settings` | Admin | Updates `log_retention_days` (`1–365`) and/or `pass_auth_enabled` (`true`/`false`) at runtime without restarting the service. |
 | **Processes** | `GET` | `/api/processes` | Viewer | Lists all processes with live `pid`, `status`, `cpu_usage`, `memory_bytes`, `uptime_secs`, and `active_log_file`. |
 | **Processes** | `POST` | `/api/processes` | Operator | Creates a new process configuration (including optional `log_retention_days` override) and optionally starts it. |
 | **Processes** | `GET` | `/api/processes/:id` | Viewer | Retrieves a single process snapshot by ID. |
 | **Processes** | `PUT` | `/api/processes/:id` | Operator | Updates process configuration; automatically restarts if currently `ONLINE`. |
 | **Processes** | `DELETE` | `/api/processes/:id` | Operator | Terminates the Windows Job Object tree and deletes the process from SQLite. |
-| **Processes** | `POST` | `/api/processes/:id/start` | Operator | Spawns the process inside a dedicated Windows Job Object. |
-| **Processes** | `POST` | `/api/processes/:id/stop` | Operator | Stops the process and terminates its entire child process tree. |
-| **Processes** | `POST` | `/api/processes/:id/restart` | Operator | Stops and immediately restarts the process, resetting consecutive failure counts. |
+| **Processes** | `POST` | `/api/processes/:id/start` | Operator | Persists `desired_state = 'running'` and spawns the process inside a dedicated Windows Job Object. |
+| **Processes** | `POST` | `/api/processes/:id/stop` | Operator | Persists `desired_state = 'stopped'`, stops the process, and terminates its entire child process tree. |
+| **Processes** | `POST` | `/api/processes/:id/restart` | Operator | Persists `desired_state = 'running'`, stops and restarts the process, resetting consecutive failure counts. |
 | **Logs** | `GET` | `/api/processes/:id/logs/dates` | Viewer | Lists retained `YYYY-MM-DD` log dates and active filename for a process. |
 | **Logs** | `GET` | `/api/processes/:id/logs/history` | Viewer | Reads historical log lines (`?lines=500` continuous cross-midnight backfill, or `?date=YYYY-MM-DD`). |
 | **Logs** | `GET` | `/api/processes/:id/logs/download` | Viewer | Downloads the raw daily `.log` file (`?date=YYYY-MM-DD`, defaults to today). |
@@ -218,7 +241,9 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
      ```powershell
      icacls "C:\ProgramData\WinPM" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
      ```
-3. **Configure Windows Defender Firewall Rules (Port `9876`):**
+3. **Protect the Ed25519 Access Pass Public Key (Optional):**
+   * If overriding the built-in public key, place your SPKI PEM file at `C:\ProgramData\WinPM\pass_public.pem` under the same `SYSTEM` / `Administrators` ACL restrictions, or disable Access Pass authentication at any time via the **Settings** tab or `WINPM_PASS_AUTH_ENABLED=false` on initial startup.
+4. **Configure Windows Defender Firewall Rules (Port `9876`):**
    * By default, WinPM binds to `0.0.0.0:9876`. Restrict inbound access to your internal management subnet or VPN interface rather than exposing the dashboard to untrusted networks:
      ```powershell
      # Allow inbound TCP 9876 only from your trusted LAN/management subnet
@@ -230,5 +255,5 @@ All endpoints under `/api/*` (except `POST /api/login`) require `Authorization: 
        -RemoteAddress 10.0.0.0/8,192.168.0.0/16 `
        -Action Allow
      ```
-4. **TLS / HTTPS Termination for Remote Access:**
+5. **TLS / HTTPS Termination for Remote Access:**
    * When accessing WinPM over non-loopback networks, place a local TLS reverse proxy (such as IIS ARR, Caddy, or Nginx on `127.0.0.1`) in front of `http://127.0.0.1:9876` with WebSocket upgrade forwarding enabled (`Upgrade` / `Connection`) so JWT bearer tokens and live log streams are encrypted in transit.

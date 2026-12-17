@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::db::{Database, NewProcessConfig, NewRuntime, Runtime};
+use crate::db::{
+    Database, NewProcessConfig, NewRuntime, Runtime, DESIRED_STATE_RUNNING, DESIRED_STATE_STOPPED,
+};
 use crate::process::ProcessManager;
 
 /// Well-known Windows OS & PM2 internal environment keys to strip from `dump.pm2`
@@ -654,6 +656,13 @@ pub async fn execute_pm2_migration(
                 }
             } else {
                 db.update_process(existing.id, new_cfg).await?;
+                let target_desired = if params.start_immediately {
+                    DESIRED_STATE_RUNNING
+                } else {
+                    DESIRED_STATE_STOPPED
+                };
+                db.update_process_desired_state(existing.id, target_desired)
+                    .await?;
             }
             updated.push(app.name);
         } else {
@@ -680,7 +689,12 @@ pub async fn execute_pm2_migration(
                     created.push(app.name);
                 }
             } else {
-                db.create_process(new_cfg).await?;
+                let desired = if params.start_immediately {
+                    DESIRED_STATE_RUNNING
+                } else {
+                    DESIRED_STATE_STOPPED
+                };
+                db.create_process_with_desired_state(new_cfg, desired).await?;
                 created.push(app.name);
             }
         }
