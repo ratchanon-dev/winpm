@@ -646,6 +646,34 @@
                 </button>
               </div>
             </form>
+            <form @submit.prevent="saveAuditRetention()" class="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 class="text-sm font-semibold text-white">Audit Log Retention (Days)</h3>
+                <p class="text-xs text-slate-400 mt-1">
+                  Automatically prune SQLite <code class="text-slate-300">audit_logs</code> older than 1&ndash;3650 days (default: 90 days).
+                </p>
+              </div>
+              <div class="flex items-center gap-2.5 shrink-0">
+                <input type="number" min="1" max="3650" x-model.number="settingsForm.audit_retention_days"
+                       class="w-24 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-sm font-mono text-center text-white focus:border-indigo-500 focus:outline-none" />
+                <button type="submit" :disabled="settingsSaving"
+                        class="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white transition">
+                  Save Audit Policy
+                </button>
+              </div>
+            </form>
+            <div class="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 class="text-sm font-semibold text-white">Online SQLite Backup (WAL-Safe)</h3>
+                <p class="text-xs text-slate-400 mt-1">
+                  Creates an atomic snapshot via <code class="text-slate-300">VACUUM INTO</code> under <code class="text-slate-300">C:\ProgramData\WinPM\backups\</code> and downloads a copy.
+                </p>
+              </div>
+              <button type="button" @click="downloadDatabaseBackup()"
+                      class="px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition shrink-0">
+                Download Backup (.db)
+              </button>
+            </div>
           </div>
         </section>
       </main>
@@ -1099,16 +1127,21 @@
       return {
         token: localStorage.getItem('winpm_token') || '',
         user: {
+          id: null,
           username: localStorage.getItem('winpm_username') || '',
           role: localStorage.getItem('winpm_role') || 'Viewer',
+          authMethod: localStorage.getItem('winpm_auth_method') || 'local',
         },
+        authConfig: { pass_auth_enabled: true },
+        loginMode: 'pass',
         activeTab: 'processes',
         pollTimer: null,
         loginForm: { username: '', password: '' },
+        passForm: { pass_token: '' },
         loginLoading: false,
         loginError: '',
-        settings: { log_retention_days: 10 },
-        settingsForm: { log_retention_days: 10 },
+        settings: { log_retention_days: 10, audit_retention_days: 90, pass_auth_enabled: true },
+        settingsForm: { log_retention_days: 10, audit_retention_days: 90, pass_auth_enabled: true },
         settingsSaving: false,
         processes: [],
         runtimes: [],
@@ -1185,20 +1218,46 @@
         get canOperate() {
           return this.user.role === 'Admin' || this.user.role === 'Operator';
         },
+        get isPassSession() {
+          return this.user.authMethod === 'pass' || this.user.id === 0;
+        },
 
         async init() {
+          await this.fetchAuthConfig();
           if (this.token) {
             try {
               const me = await this.apiFetch('/api/me');
+              this.user.id = me.id;
               this.user.username = me.username;
               this.user.role = me.role;
+              this.user.authMethod = me.id === 0 ? 'pass' : (localStorage.getItem('winpm_auth_method') || 'local');
               localStorage.setItem('winpm_username', me.username);
               localStorage.setItem('winpm_role', me.role);
+              localStorage.setItem('winpm_auth_method', this.user.authMethod);
               await this.bootstrapDashboard();
             } catch {
               this.clearSession();
             }
           }
+        },
+
+        async fetchAuthConfig() {
+          try {
+            const res = await fetch('/api/auth/config');
+            if (res.ok) {
+              const cfg = await res.json();
+              this.authConfig.pass_auth_enabled = Boolean(cfg.pass_auth_enabled);
+              this.loginMode = this.authConfig.pass_auth_enabled ? 'pass' : 'local';
+            }
+          } catch {
+            this.authConfig.pass_auth_enabled = false;
+            this.loginMode = 'local';
+          }
+        },
+
+        setLoginMode(mode) {
+          this.loginError = '';
+          this.loginMode = (mode === 'pass' && !this.authConfig.pass_auth_enabled) ? 'local' : mode;
         },
 
         async bootstrapDashboard() {
@@ -1232,6 +1291,7 @@
           if (tab === 'runtimes') this.fetchRuntimes();
           if (tab === 'audit') this.fetchAuditLogs();
           if (tab === 'users' && this.isAdmin) this.fetchUsers();
+          if (tab === 'settings' && this.isAdmin) this.fetchSettings();
         },
 
         async apiFetch(url, options = {}) {
@@ -1243,7 +1303,7 @@
             headers['Authorization'] = `Bearer ${this.token}`;
           }
           const res = await fetch(url, { ...options, headers });
-          if (res.status === 401 && url !== '/api/login') {
+          if (res.status === 401 && url !== '/api/login' && url !== '/api/login/pass') {
             this.clearSession();
             throw new Error('Session expired. Please sign in again.');
           }
@@ -1270,10 +1330,11 @@
               body: JSON.stringify(this.loginForm),
             });
             this.token = data.token;
-            this.user = { username: data.username, role: data.role };
+            this.user = { id: null, username: data.username, role: data.role, authMethod: 'local' };
             localStorage.setItem('winpm_token', data.token);
             localStorage.setItem('winpm_username', data.username);
             localStorage.setItem('winpm_role', data.role);
+            localStorage.setItem('winpm_auth_method', 'local');
             this.loginForm.password = '';
             this.notify(`Signed in as ${data.username} (${data.role})`, 'success');
             await this.bootstrapDashboard();
@@ -1284,28 +1345,89 @@
           }
         },
 
-        logout() {
+        async loginWithPass() {
+          this.loginError = '';
+          const rawToken = (this.passForm.pass_token || '').trim();
+          if (!rawToken) {
+            this.loginError = 'Please paste your signed Access Pass token';
+            return;
+          }
+          this.loginLoading = true;
+          try {
+            const data = await this.apiFetch('/api/login/pass', {
+              method: 'POST',
+              body: JSON.stringify({ pass_token: rawToken }),
+            });
+            this.token = data.token;
+            this.user = { id: 0, username: data.username, role: data.role, authMethod: 'pass' };
+            localStorage.setItem('winpm_token', data.token);
+            localStorage.setItem('winpm_username', data.username);
+            localStorage.setItem('winpm_role', data.role);
+            localStorage.setItem('winpm_auth_method', 'pass');
+            this.passForm.pass_token = '';
+            this.notify(`Signed in via Access Pass as ${data.username} (${data.role})`, 'success');
+            await this.bootstrapDashboard();
+          } catch (err) {
+            this.loginError = err.message || 'Access Pass verification failed';
+          } finally {
+            this.loginLoading = false;
+          }
+        },
+
+        async logout() {
           this.closeLogsModal();
           this.clearSession();
+          await this.fetchAuthConfig();
           this.notify('Signed out', 'info');
         },
 
         clearSession() {
           this.stopPolling();
           this.token = '';
-          this.user = { username: '', role: 'Viewer' };
+          this.activeTab = 'processes';
+          this.user = { id: null, username: '', role: 'Viewer', authMethod: 'local' };
           localStorage.removeItem('winpm_token');
           localStorage.removeItem('winpm_username');
           localStorage.removeItem('winpm_role');
+          localStorage.removeItem('winpm_auth_method');
         },
 
         async fetchSettings() {
           try {
             const data = await this.apiFetch('/api/settings');
             this.settings.log_retention_days = data.log_retention_days || 10;
+            this.settings.audit_retention_days = data.audit_retention_days || 90;
+            this.settings.pass_auth_enabled = typeof data.pass_auth_enabled === 'boolean' ? data.pass_auth_enabled : true;
             this.settingsForm.log_retention_days = this.settings.log_retention_days;
+            this.settingsForm.audit_retention_days = this.settings.audit_retention_days;
+            this.settingsForm.pass_auth_enabled = this.settings.pass_auth_enabled;
+            this.authConfig.pass_auth_enabled = this.settings.pass_auth_enabled;
           } catch (err) {
             this.notify(err.message, 'error');
+          }
+        },
+
+        async togglePassAuthSetting() {
+          if (!this.isAdmin || this.settingsSaving) return;
+          const nextVal = !this.settingsForm.pass_auth_enabled;
+          this.settingsSaving = true;
+          try {
+            const res = await this.apiFetch('/api/settings', {
+              method: 'PUT',
+              body: JSON.stringify({ pass_auth_enabled: nextVal }),
+            });
+            this.settings.pass_auth_enabled = Boolean(res.pass_auth_enabled);
+            this.settingsForm.pass_auth_enabled = this.settings.pass_auth_enabled;
+            this.authConfig.pass_auth_enabled = this.settings.pass_auth_enabled;
+            this.notify(
+              `Access Pass (@fellowlis.com) ${this.settings.pass_auth_enabled ? 'enabled' : 'disabled'}`,
+              'success'
+            );
+          } catch (err) {
+            this.notify(err.message, 'error');
+            this.settingsForm.pass_auth_enabled = this.settings.pass_auth_enabled;
+          } finally {
+            this.settingsSaving = false;
           }
         },
 
@@ -1320,17 +1442,72 @@
           try {
             const res = await this.apiFetch('/api/settings', {
               method: 'PUT',
-              body: JSON.stringify({ log_retention_days: days }),
+              body: JSON.stringify({
+                log_retention_days: days,
+                pass_auth_enabled: Boolean(this.settingsForm.pass_auth_enabled),
+              }),
             });
             this.settings.log_retention_days = res.log_retention_days;
+            this.settings.pass_auth_enabled = Boolean(res.pass_auth_enabled);
             this.settingsForm.log_retention_days = res.log_retention_days;
+            this.settingsForm.pass_auth_enabled = this.settings.pass_auth_enabled;
+            this.authConfig.pass_auth_enabled = this.settings.pass_auth_enabled;
             const prunedMsg = res.pruned_files > 0 ? ` (${res.pruned_files} old log file(s) pruned)` : '';
             this.notify(`Global log retention updated to ${res.log_retention_days} days${prunedMsg}`, 'success');
           } catch (err) {
             this.notify(err.message, 'error');
             this.settingsForm.log_retention_days = this.settings.log_retention_days;
+            this.settingsForm.pass_auth_enabled = this.settings.pass_auth_enabled;
           } finally {
             this.settingsSaving = false;
+          }
+        },
+
+        async saveAuditRetention() {
+          if (!this.isAdmin) return;
+          const auditDays = Number(this.settingsForm.audit_retention_days);
+          if (!Number.isInteger(auditDays) || auditDays < 1 || auditDays > 3650) {
+            this.notify('Audit retention days must be between 1 and 3650', 'error');
+            return;
+          }
+          this.settingsSaving = true;
+          try {
+            const res = await this.apiFetch('/api/settings', {
+              method: 'PUT',
+              body: JSON.stringify({ audit_retention_days: auditDays }),
+            });
+            this.settings.audit_retention_days = res.audit_retention_days;
+            this.settingsForm.audit_retention_days = res.audit_retention_days;
+            this.notify(`Audit retention updated to ${res.audit_retention_days} days`, 'success');
+          } catch (err) {
+            this.notify(err.message, 'error');
+          } finally {
+            this.settingsSaving = false;
+          }
+        },
+
+        async downloadDatabaseBackup() {
+          if (!this.isAdmin) return;
+          try {
+            const res = await fetch('/api/backup/download', {
+              headers: { 'Authorization': `Bearer ${this.token}` },
+            });
+            if (!res.ok) throw new Error(`Backup failed (HTTP ${res.status})`);
+            const blob = await res.blob();
+            const disposition = res.headers.get('Content-Disposition') || '';
+            const match = disposition.match(/filename="([^"]+)"/);
+            const filename = match ? match[1] : `winpm-backup-${new Date().toISOString().slice(0, 10)}.db`;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+            this.notify(`Downloaded SQLite backup (${filename})`, 'success');
+          } catch (err) {
+            this.notify(err.message, 'error');
           }
         },
 

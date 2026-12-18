@@ -14,11 +14,8 @@ use crate::db::{
 };
 use crate::process::ProcessManager;
 
-/// Well-known Windows OS & PM2 internal environment keys to strip from `dump.pm2`
-/// so only genuine user application configuration (`PORT`, `NODE_ENV`, `MONGO_URI`,
-/// `DB_URI`, `SECRET_KEY`, `DOTENV_CONFIG_PATH`, `CORS_ORIGIN`, `NODE_OPTIONS`, etc.) is preserved.
 const STRIPPED_EXACT_ENV_KEYS: &[&str] = &[
-    // PM2 internal keys
+
     "NODE_APP_INSTANCE",
     "VIZION_RUNNING",
     "WINDOWSHIDE",
@@ -55,7 +52,7 @@ const STRIPPED_EXACT_ENV_KEYS: &[&str] = &[
     "VERSION",
     "VERSIONING",
     "VIZION",
-    // Standard Windows / shell environment noise dumped by PM2 into process env snapshots
+
     "ALLUSERSPROFILE",
     "APPDATA",
     "CLIENTNAME",
@@ -110,10 +107,6 @@ const STRIPPED_EXACT_ENV_KEYS: &[&str] = &[
     "CHOCOLATEYINSTALL",
     "CHOCOLATEYLASTPATHUPDATE",
 ];
-
-// ============================================================================
-// Public Types & Payloads
-// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -230,13 +223,6 @@ pub struct Pm2MigrateResponse {
     pub stopped_pm2_homes: Vec<Pm2KillOutcome>,
 }
 
-// ============================================================================
-// Discovery & Scanning
-// ============================================================================
-
-/// Scans standard Windows PM2 homes (`%PM2_HOME%`, `C:\Users\*\.pm2`, `D:\Firmer\.pm2_local`,
-/// `D:\Firmer\.pm2_online`, plus `custom_pm2_homes`), parses `dump.pm2`, filters environment
-/// variables, merges `node_args` into `NODE_OPTIONS`, and matches interpreters against WinPM `runtimes`.
 pub async fn scan_pm2(db: &Database, custom_pm2_homes: &[String]) -> Result<Pm2ScanResponse> {
     let existing_processes = db.list_processes().await?;
     let existing_names: HashSet<String> = existing_processes
@@ -273,7 +259,7 @@ fn scan_pm2_blocking(
         let dump_str = dump_path.to_string_lossy().to_string();
 
         if !dump_path.is_file() {
-            // Always report custom homes or existing `.pm2*` directories that lack a dump file
+
             if home_dir.exists()
                 || custom_homes
                     .iter()
@@ -335,7 +321,7 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         if p.as_os_str().is_empty() {
             return;
         }
-        // If someone passed `...\dump.pm2` directly, normalize to its parent directory
+
         let dir = if p
             .file_name()
             .and_then(|n| n.to_str())
@@ -353,7 +339,6 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         }
     };
 
-    // 1. `%PM2_HOME%` environment variable
     if let Ok(env_home) = env::var("PM2_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
@@ -361,7 +346,6 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         }
     }
 
-    // 2. `C:\Users\*\.pm2`
     let users_root = Path::new(r"C:\Users");
     if let Ok(entries) = fs::read_dir(users_root) {
         for entry in entries.flatten() {
@@ -375,7 +359,6 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         }
     }
 
-    // Also check `%USERPROFILE%\.pm2` in case profiles live on a non-C: volume
     if let Ok(profile) = env::var("USERPROFILE") {
         let trimmed = profile.trim();
         if !trimmed.is_empty() {
@@ -386,7 +369,6 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         }
     }
 
-    // 3. `D:\Firmer\.pm2_local` and `D:\Firmer\.pm2_online`
     let firmer_local = PathBuf::from(r"D:\Firmer\.pm2_local");
     if firmer_local.exists() {
         push_unique(firmer_local);
@@ -396,7 +378,6 @@ fn collect_candidate_pm2_homes(custom_homes: &[String]) -> Vec<PathBuf> {
         push_unique(firmer_online);
     }
 
-    // 4. Custom PM2 homes supplied via API query/body or CLI `--pm2-home`
     for raw in custom_homes {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -427,7 +408,7 @@ fn parse_dump_file(
     default_node_on_path: Option<&Path>,
 ) -> Result<Vec<DiscoveredPm2App>> {
     let raw_bytes = fs::read(dump_path)?;
-    // Strip UTF-8 BOM if present
+
     let raw_text = String::from_utf8_lossy(&raw_bytes);
     let trimmed = raw_text.trim_start_matches('\u{feff}').trim();
 
@@ -450,7 +431,7 @@ fn parse_dump_file(
 
     let dump_str = dump_path.to_string_lossy().to_string();
     let mut discovered = Vec::new();
-    // Deduplicate cluster-mode sibling instances inside the same `dump.pm2` that share the same `name`
+
     let mut seen_names_in_dump = HashSet::new();
 
     for item in entries {
@@ -458,7 +439,6 @@ fn parse_dump_file(
             continue;
         };
 
-        // PM2 dump entries store fields at top-level and/or nested inside `pm2_env`
         let pm2_env = obj.get("pm2_env").and_then(Value::as_object);
 
         let script = extract_string_field(obj, pm2_env, &["pm_exec_path", "script"])
@@ -536,17 +516,6 @@ fn parse_dump_file(
     Ok(discovered)
 }
 
-// ============================================================================
-// Migration Execution (Shared by REST API & CLI `winpm migrate-pm2`)
-// ============================================================================
-
-/// Executes the full PM2 -> WinPM migration against `Database` and optional live `ProcessManager`:
-/// 1. Discovers apps across standard + custom PM2 homes
-/// 2. Auto-registers any new on-disk `.exe` interpreter into `runtimes`
-/// 3. Optionally stops old PM2 daemons (`pm2 kill` with `PM2_HOME`) before spawning new processes
-///    so migrated ports (`PORT`) do not collide
-/// 4. Creates or overwrites WinPM processes (and starts them in Job Objects if `pm` is active and `start_immediately` is true)
-/// 5. Records an immutable `PM2_MIGRATE` entry in `audit_logs`.
 pub async fn execute_pm2_migration(
     db: &Database,
     pm: Option<&ProcessManager>,
@@ -572,7 +541,6 @@ pub async fn execute_pm2_migration(
         })
         .collect();
 
-    // Determine which PM2 homes contain apps that will actually be migrated
     let mut homes_to_kill: Vec<String> = Vec::new();
     let mut seen_kill_homes: HashSet<String> = HashSet::new();
 
@@ -586,8 +554,6 @@ pub async fn execute_pm2_migration(
         }
     }
 
-    // If `stop_old_pm2` is requested and no specific apps matched (or all homes with dumps should be stopped
-    // when custom homes were passed), also include scanned homes that had a valid dump and selected apps
     if params.stop_old_pm2 && homes_to_kill.is_empty() && selected_filter.is_none() {
         for h in &scan.scanned_homes {
             if h.dump_exists && h.app_count > 0 {
@@ -599,7 +565,6 @@ pub async fn execute_pm2_migration(
         }
     }
 
-    // Stop old PM2 daemons BEFORE starting new WinPM Job Objects so bound TCP ports are released cleanly
     let mut stopped_pm2_homes = Vec::new();
     if params.stop_old_pm2 {
         for home in homes_to_kill {
@@ -622,7 +587,7 @@ pub async fn execute_pm2_migration(
     for app in target_apps {
         let name_key = app.name.to_ascii_lowercase();
         if !seen_migrated_names.insert(name_key) {
-            // If the same process name appears across two different PM2 homes, apply conflict strategy
+
             if params.conflict_strategy == ConflictStrategy::Skip {
                 skipped.push(app.name.clone());
                 continue;
@@ -635,15 +600,14 @@ pub async fn execute_pm2_migration(
             continue;
         }
 
-        // Resolve or auto-register runtime interpreter in `runtimes`
         let final_interpreter = ensure_runtime_registered(db, &mut runtimes, &mut registered_runtimes, &app).await;
 
         let mut new_cfg = app.to_new_process_config(final_interpreter);
-        // Keep `auto_start = true` for Session 0 boot persistence
+
         new_cfg.auto_start = true;
 
         if let Some(existing) = existing_proc {
-            // Overwrite strategy
+
             if let Some(pm_ref) = pm {
                 pm_ref.update_process(existing.id, new_cfg).await?;
                 if params.start_immediately {
@@ -666,9 +630,9 @@ pub async fn execute_pm2_migration(
             }
             updated.push(app.name);
         } else {
-            // New process
+
             if let Some(pm_ref) = pm {
-                // Create in DB first so we control immediate spawn explicitly according to `start_immediately`
+
                 if params.start_immediately {
                     match pm_ref.create_process(new_cfg, true).await {
                         Ok(_) => {
@@ -680,11 +644,11 @@ pub async fn execute_pm2_migration(
                         }
                     }
                 } else {
-                    // Persist with `auto_start = true` for future boots without spawning immediately when `start_immediately == false`
+
                     let mut deferred_cfg = new_cfg.clone();
                     deferred_cfg.auto_start = false;
                     let snap = pm_ref.create_process(deferred_cfg, false).await?;
-                    // Restore `auto_start = true` in DB & memory without starting right now
+
                     let _ = pm_ref.update_process(snap.id, new_cfg).await;
                     created.push(app.name);
                 }
@@ -743,7 +707,7 @@ async fn ensure_runtime_registered(
 
     if let Some(ref exe_str) = app.resolved_interpreter_exe {
         let exe_path = Path::new(exe_str);
-        // Check again against `runtimes` in case a prior app in the same batch just registered it
+
         let target_key = normalize_win_path_key(exe_path);
         if let Some(existing) = runtimes
             .iter()
@@ -808,10 +772,6 @@ async fn ensure_runtime_registered(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         .map(String::from)
 }
-
-// ============================================================================
-// Field Mapping, Env Filtering, `node_args` & Interpreter Helpers
-// ============================================================================
 
 fn extract_string_field(
     top: &serde_json::Map<String, Value>,
@@ -904,21 +864,16 @@ fn extract_string_list(
     Vec::new()
 }
 
-/// Extracts user environment variables from `pm2_env.env` (and top-level `pm2_env` scalar user vars)
-/// while stripping PM2 internal metadata (`PM2_*`, `NODE_APP_INSTANCE`, `vizion_running`, `axm_*`,
-/// `windowsHide`, `autorestart`, `exec_mode`, etc.) and Windows host OS snapshot noise.
 fn extract_filtered_env(
     top: &serde_json::Map<String, Value>,
     pm2_env: Option<&serde_json::Map<String, Value>>,
 ) -> HashMap<String, String> {
     let mut cleaned = HashMap::new();
 
-    // Layer 1: `pm2_env` top-level scalar env keys (PM2 flattens active env onto `pm2_env`)
     if let Some(pe) = pm2_env {
         collect_clean_env_entries(pe, &mut cleaned);
     }
 
-    // Layer 2: Explicit `env` object inside `pm2_env.env` or `top.env` (takes precedence)
     if let Some(env_obj) = top.get("env").and_then(Value::as_object) {
         collect_clean_env_entries(env_obj, &mut cleaned);
     }
@@ -942,7 +897,6 @@ fn collect_clean_env_entries(
             continue;
         }
 
-        // Only keep scalar values (skip nested PM2 objects/arrays like `axm_monitor`, `env_production`, `_pm2_*`)
         let scalar_str = match val {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
@@ -957,7 +911,6 @@ fn collect_clean_env_entries(
 fn should_strip_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
 
-    // Strip PM2 / Keymetrics / internal prefixes & special Windows drive pseudo-vars (`=C:`, `=ExitCode`)
     if upper.starts_with("PM2_")
         || upper.starts_with("PM_")
         || upper.starts_with("AXM_")
@@ -974,8 +927,6 @@ fn should_strip_env_key(key: &str) -> bool {
         return true;
     }
 
-    // In `pm2_env` flattened objects, lowercase keys with underscores/camelCase (other than user uppercase vars)
-    // are PM2 internal runtime fields (e.g. `kill_timeout`, `listen_timeout`, `min_uptime`, `prev_restart_delay`).
     if key.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()) {
         return true;
     }
@@ -983,8 +934,6 @@ fn should_strip_env_key(key: &str) -> bool {
     false
 }
 
-/// Merges PM2 `node_args` (e.g. `["-r", "D:/Firmer/online_socket_shim.js"]` or
-/// `["-r D:/Firmer/online_socket_shim.js"]`) into `NODE_OPTIONS` inside `env_vars` without duplicating flags.
 pub fn merge_node_args_into_env(env_vars: &mut HashMap<String, String>, node_args: &[String]) {
     if node_args.is_empty() {
         return;
@@ -1007,7 +956,6 @@ pub fn merge_node_args_into_env(env_vars: &mut HashMap<String, String>, node_arg
         return;
     }
 
-    // Find any existing `NODE_OPTIONS` key case-insensitively
     let existing_key = env_vars
         .keys()
         .find(|k| k.eq_ignore_ascii_case("NODE_OPTIONS"))
@@ -1036,7 +984,6 @@ fn resolve_and_match_interpreter(
 ) -> (Option<String>, Option<String>, bool) {
     let interp_trimmed = raw_interpreter.map(str::trim).unwrap_or("");
 
-    // Direct executable / `none` interpreter
     if interp_trimmed.eq_ignore_ascii_case("none") {
         return (None, None, false);
     }
@@ -1047,7 +994,6 @@ fn resolve_and_match_interpreter(
         || script_lower.ends_with(".mjs")
         || script_lower.ends_with(".ts");
 
-    // 1. Determine candidate interpreter path or alias
     let candidate_exe: Option<PathBuf> = if interp_trimmed.is_empty() {
         if looks_like_js {
             default_node_on_path.map(Path::to_path_buf)
@@ -1059,7 +1005,7 @@ fn resolve_and_match_interpreter(
     {
         default_node_on_path.map(Path::to_path_buf)
     } else {
-        // Check if `raw_interpreter` directly matches a registered WinPM runtime name
+
         if let Some(rt) = existing_runtimes
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(interp_trimmed))
@@ -1078,14 +1024,13 @@ fn resolve_and_match_interpreter(
     };
 
     let Some(exe_path) = candidate_exe else {
-        // Return None for direct `.exe`/`.bat`/`.cmd` scripts when no interpreter was specified
+
         return (None, None, false);
     };
 
     let resolved_exe_str = exe_path.to_string_lossy().to_string();
     let exe_key = normalize_win_path_key(&exe_path);
 
-    // 2. Match against existing WinPM `runtimes` by normalized executable path
     if let Some(matched) = existing_runtimes
         .iter()
         .find(|r| normalize_win_path_key(Path::new(&r.path)) == exe_key)
@@ -1093,7 +1038,6 @@ fn resolve_and_match_interpreter(
         return (Some(resolved_exe_str), Some(matched.name.clone()), false);
     }
 
-    // 3. If not registered yet and `.exe` exists on disk, flag for auto-registration
     let is_exe_on_disk = exe_path.is_file()
         && exe_path
             .extension()
@@ -1111,7 +1055,6 @@ fn derive_runtime_alias(exe_path: &Path) -> String {
         .unwrap_or("runtime")
         .to_ascii_lowercase();
 
-    // Try reading `node --version` if this is a `node.exe` binary, or fall back to parent folder version
     if stem == "node" {
         if let Some(parent_name) = exe_path
             .parent()

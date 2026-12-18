@@ -12,22 +12,16 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
-/// Safe RAII wrapper around a Windows Job Object handle.
-/// Configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that dropping or
-/// terminating the handle reaps the root process and every descendant child process.
 #[derive(Debug)]
 pub struct JobObject {
     handle: HANDLE,
 }
 
-// SAFETY: Win32 Job Object kernel handles are thread-safe across kernel syscalls
-// (`AssignProcessToJobObject`, `TerminateJobObject`, `CloseHandle`).
 unsafe impl Send for JobObject {}
 unsafe impl Sync for JobObject {}
 
 impl JobObject {
-    /// Creates an anonymous Job Object configured to kill all assigned processes
-    /// automatically when the job handle is closed.
+
     pub fn new() -> Result<Self> {
         unsafe {
             let handle = CreateJobObjectW(None, PCWSTR::null())
@@ -58,7 +52,6 @@ impl JobObject {
         }
     }
 
-    /// Assigns a `tokio::process::Child` directly via its raw process handle.
     pub fn assign_child(&self, child: &Child) -> Result<()> {
         let raw = child
             .raw_handle()
@@ -72,7 +65,6 @@ impl JobObject {
         Ok(())
     }
 
-    /// Assigns an arbitrary process by PID (opens temporary handle with `PROCESS_SET_QUOTA | PROCESS_TERMINATE`).
     pub fn assign_pid(&self, pid: u32) -> Result<()> {
         unsafe {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
@@ -86,7 +78,6 @@ impl JobObject {
         Ok(())
     }
 
-    /// Immediately terminates all processes currently associated with this Job Object.
     pub fn terminate(&self, exit_code: u32) -> Result<()> {
         if self.handle.is_invalid() {
             return Ok(());
@@ -98,7 +89,6 @@ impl JobObject {
         Ok(())
     }
 
-    /// Exposes the underlying `HANDLE` if needed by lower-level Win32 calls.
     pub fn as_handle(&self) -> HANDLE {
         self.handle
     }
@@ -108,8 +98,7 @@ impl Drop for JobObject {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
             unsafe {
-                // Explicitly terminate before closing to guarantee deterministic tree teardown,
-                // even if another handle reference was duplicated internally.
+
                 let _ = TerminateJobObject(self.handle, 1);
                 let _ = CloseHandle(self.handle);
             }

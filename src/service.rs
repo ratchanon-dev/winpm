@@ -8,6 +8,11 @@ use anyhow::{Context, Result};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows_service::{
     define_windows_service,
     service::{
@@ -31,16 +36,62 @@ pub const SERVICE_DESCRIPTION: &str =
 
 static CONFIGURED_PORT: OnceLock<u16> = OnceLock::new();
 
+struct SingleInstanceGuard(HANDLE);
+
+unsafe impl Send for SingleInstanceGuard {}
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl SingleInstanceGuard {
+    fn acquire() -> Result<Self> {
+        let mut wide: Vec<u16> = "Global\\WinPM_Daemon_Singleton_Mutex"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = match CreateMutexW(None, true, PCWSTR(wide.as_mut_ptr())) {
+                Ok(h) => h,
+                Err(err) => {
+                    if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                        anyhow::bail!(
+                            "Another WinPM daemon/service instance is already running on this machine."
+                        );
+                    }
+                    let mut local_wide: Vec<u16> = "Local\\WinPM_Daemon_Singleton_Mutex"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    CreateMutexW(None, true, PCWSTR(local_wide.as_mut_ptr()))
+                        .context("Failed creating WinPM single-instance mutex")?
+                }
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                anyhow::bail!(
+                    "Another WinPM daemon/service instance is already running on this machine."
+                );
+            }
+            Ok(Self(handle))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 define_windows_service!(ffi_service_main, winpm_service_main);
 
-/// Registers `WinPM` with the Windows Service Control Manager (requires Administrator privileges).
-/// Configures `LocalSystem` account, `AutoStart`, and automatic SCM crash recovery.
 pub fn install_service(port: u16) -> Result<()> {
     let manager_access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)
         .context("Failed to connect to Windows Service Control Manager (run as Administrator)")?;
 
-    // Check if service already exists
     if service_manager
         .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
         .is_ok()
@@ -68,7 +119,7 @@ pub fn install_service(port: u16) -> Result<()> {
         executable_path: exe_path.clone(),
         launch_arguments: launch_args,
         dependencies: vec![],
-        account_name: None, // None defaults to NT AUTHORITY\LocalSystem
+        account_name: None,
         account_password: None,
     };
 
@@ -81,7 +132,6 @@ pub fn install_service(port: u16) -> Result<()> {
 
     let _ = service.set_description(SERVICE_DESCRIPTION);
 
-    // Configure SCM auto-restart recovery if the WinPM host service ever crashes unexpectedly
     let failure_actions = ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
         reboot_msg: None,
@@ -113,7 +163,6 @@ pub fn install_service(port: u16) -> Result<()> {
     println!("  Start Type : Automatic");
     println!("  Web UI     : http://localhost:{port}");
 
-    // Attempt to start the service immediately upon install
     match service.start::<&OsStr>(&[]) {
         Ok(()) => println!("Service '{SERVICE_NAME}' started successfully."),
         Err(err) => println!(
@@ -124,7 +173,6 @@ pub fn install_service(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Stops (if running) and deletes the `WinPM` Windows Service.
 pub fn uninstall_service() -> Result<()> {
     let manager_access = ServiceManagerAccess::CONNECT;
     let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)
@@ -144,7 +192,6 @@ pub fn uninstall_service() -> Result<()> {
         println!("Stopping '{SERVICE_NAME}' service...");
         let _ = service.stop();
 
-        // Poll up to 15 seconds for clean JobObject teardown
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(400));
@@ -164,9 +211,6 @@ pub fn uninstall_service() -> Result<()> {
     Ok(())
 }
 
-/// Inspects SCM to check whether the `WinPM` Windows Service is currently running and,
-/// if `start_requested` is true, restarts or starts it so newly migrated SQLite processes
-/// are immediately spawned inside Session 0 Job Objects.
 pub fn reload_or_start_service_if_installed(start_requested: bool) -> Result<Option<String>> {
     let Ok(service_manager) =
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -213,7 +257,6 @@ pub fn reload_or_start_service_if_installed(start_requested: bool) -> Result<Opt
     ))
 }
 
-/// Entry point invoked by `winpm service --port <PORT>` when started by Windows SCM.
 pub fn dispatch_service(port: u16) -> Result<()> {
     let _ = CONFIGURED_PORT.set(port);
     init_service_file_logging();
@@ -225,7 +268,6 @@ pub fn dispatch_service(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Callback invoked on the SCM service main thread.
 fn winpm_service_main(_arguments: Vec<OsString>) {
     let port = CONFIGURED_PORT.get().copied().unwrap_or(9876);
 
@@ -260,7 +302,6 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)
         .context("Failed registering SCM service control handler")?;
 
-    // 1. Report StartPending while SQLite & auto_start processes initialize
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::StartPending,
@@ -283,7 +324,7 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
         run_server(
             port,
             Some(move || {
-                // 2. Report Running once DB, ProcessManager, and TCP socket are bound
+
                 if let Err(err) = status_for_ready.set_service_status(ServiceStatus {
                     service_type: ServiceType::OWN_PROCESS,
                     current_state: ServiceState::Running,
@@ -298,7 +339,7 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
             }),
             async move {
                 let _ = shutdown_rx.await;
-                // 3. Report StopPending while child JobObjects terminate
+
                 let _ = status_handle.set_service_status(ServiceStatus {
                     service_type: ServiceType::OWN_PROCESS,
                     current_state: ServiceState::StopPending,
@@ -321,7 +362,6 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
         }
     };
 
-    // 4. Report final Stopped state to SCM
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,
@@ -335,9 +375,6 @@ fn execute_service_lifecycle(port: u16) -> Result<()> {
     run_result
 }
 
-/// Core async engine shared between `winpm run` (console) and `winpm service` (Session 0).
-/// Initializes SQLite, starts all `auto_start == true` processes, serves Axum + Web Dashboard,
-/// and terminates all Job Objects upon shutdown signal.
 pub async fn run_server<F, S>(
     port: u16,
     on_ready: Option<F>,
@@ -347,12 +384,12 @@ where
     F: FnOnce(),
     S: std::future::Future<Output = ()> + Send + 'static,
 {
+    let _singleton_guard = SingleInstanceGuard::acquire()?;
+
     info!("Initializing WinPM SQLite database...");
     let db = Database::init_default().context("Failed initializing WinPM SQLite database")?;
     info!("Database initialized at {}", db.path().display());
 
-    // ProcessManager::init loads all configured processes from SQLite, prunes expired daily logs,
-    // spawns every process where `auto_start == true`, and starts background telemetry & retention workers.
     info!("Initializing ProcessManager and launching auto-start processes...");
     let pm = ProcessManager::init(db.clone())
         .await
@@ -414,8 +451,6 @@ where
     Ok(())
 }
 
-/// Writes service-level diagnostics to `C:\ProgramData\WinPM\service.log` when running
-/// headless in Session 0 without an attached console.
 fn init_service_file_logging() {
     let _ = std::fs::create_dir_all(DEFAULT_DB_DIR);
     let log_file_path = format!(r"{DEFAULT_DB_DIR}\service.log");

@@ -16,8 +16,11 @@ use thiserror::Error;
 pub const DEFAULT_DB_DIR: &str = r"C:\ProgramData\WinPM";
 pub const DEFAULT_DB_PATH: &str = r"C:\ProgramData\WinPM\winpm.db";
 pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 10;
+pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_PASS_AUTH_ENABLED: bool = true;
+pub const DEFAULT_BACKUP_DIR: &str = r"C:\ProgramData\WinPM\backups";
 const SETTING_LOG_RETENTION_DAYS: &str = "log_retention_days";
+const SETTING_AUDIT_RETENTION_DAYS: &str = "audit_retention_days";
 const SETTING_PASS_AUTH_ENABLED: &str = "pass_auth_enabled";
 
 pub const DESIRED_STATE_RUNNING: &str = "running";
@@ -54,10 +57,6 @@ pub enum DbError {
 }
 
 pub type DbResult<T> = Result<T, DbError>;
-
-// ============================================================================
-// Domain Models
-// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -100,6 +99,7 @@ impl FromStr for Role {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub log_retention_days: i64,
+    pub audit_retention_days: i64,
     pub pass_auth_enabled: bool,
 }
 
@@ -107,6 +107,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+            audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             pass_auth_enabled: DEFAULT_PASS_AUTH_ENABLED,
         }
     }
@@ -189,6 +190,26 @@ pub fn normalize_desired_state(raw: &str) -> &'static str {
     }
 }
 
+fn normalize_db_compare_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent)
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .join(name),
+            _ => abs,
+        }
+    });
+    let raw = resolved.to_string_lossy().replace('/', "\\");
+    raw.trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Runtime {
     pub id: i64,
@@ -222,10 +243,6 @@ pub struct AuditLog {
     pub details: Option<String>,
 }
 
-// ============================================================================
-// Database Handle
-// ============================================================================
-
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -233,12 +250,11 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens or creates the SQLite database at `C:\ProgramData\WinPM\winpm.db`
+
     pub fn init_default() -> DbResult<Self> {
         Self::init(DEFAULT_DB_PATH)
     }
 
-    /// Opens or creates the SQLite database at a custom path
     pub fn init<P: AsRef<Path>>(path: P) -> DbResult<Self> {
         let db_path = path.as_ref().to_path_buf();
 
@@ -250,7 +266,6 @@ impl Database {
 
         let conn = Connection::open(&db_path)?;
 
-        // Enable WAL mode and foreign keys for optimal Session 0 service concurrency
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -273,8 +288,6 @@ impl Database {
         &self.db_path
     }
 
-    /// Executes a synchronous closure against the mutex-protected SQLite connection
-    /// inside Tokio's blocking threadpool.
     async fn execute_blocking<F, T>(&self, f: F) -> DbResult<T>
     where
         F: FnOnce(&Connection) -> DbResult<T> + Send + 'static,
@@ -342,7 +355,6 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_processes_name ON processes(name);",
         )?;
 
-        // Idempotent migration for existing `winpm.db` files created before `log_retention_days`
         let existing_cols = {
             let mut stmt = conn.prepare("PRAGMA table_info(processes)")?;
             let cols = stmt
@@ -373,7 +385,6 @@ impl Database {
             )?;
         }
 
-        // Seed default global retention setting (10 days) if not already present
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
             params![
@@ -382,7 +393,14 @@ impl Database {
             ],
         )?;
 
-        // Seed initial `pass_auth_enabled` setting (respecting `WINPM_PASS_AUTH_ENABLED` if not yet present in SQLite)
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![
+                SETTING_AUDIT_RETENTION_DAYS,
+                DEFAULT_AUDIT_RETENTION_DAYS.to_string()
+            ],
+        )?;
+
         let initial_pass_auth = std::env::var("WINPM_PASS_AUTH_ENABLED")
             .ok()
             .and_then(|v| parse_env_bool(&v))
@@ -429,10 +447,6 @@ impl Database {
         Ok(())
     }
 
-    // ========================================================================
-    // Password Helpers
-    // ========================================================================
-
     pub fn hash_password(plain: &str) -> DbResult<String> {
         let salt = SaltString::generate(&mut OsRng);
         let argon2 = Argon2::default();
@@ -448,10 +462,6 @@ impl Database {
             .verify_password(plain.as_bytes(), &parsed_hash)
             .is_ok())
     }
-
-    // ========================================================================
-    // CRUD: Global Settings
-    // ========================================================================
 
     fn read_settings_sync(conn: &Connection) -> DbResult<AppSettings> {
         let raw_days: Option<String> = conn
@@ -475,12 +485,26 @@ impl Database {
             )
             .optional()?;
 
+        let raw_audit_days: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_AUDIT_RETENTION_DAYS],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let audit_retention_days = raw_audit_days
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|d| (1..=3650).contains(d))
+            .unwrap_or(DEFAULT_AUDIT_RETENTION_DAYS);
+
         let pass_auth_enabled = raw_pass_auth
             .map(|v| parse_setting_bool(&v, DEFAULT_PASS_AUTH_ENABLED))
             .unwrap_or(DEFAULT_PASS_AUTH_ENABLED);
 
         Ok(AppSettings {
             log_retention_days: days,
+            audit_retention_days,
             pass_auth_enabled,
         })
     }
@@ -497,12 +521,20 @@ impl Database {
     pub async fn update_settings(
         &self,
         days: Option<i64>,
+        audit_days: Option<i64>,
         pass_auth_enabled: Option<bool>,
     ) -> DbResult<AppSettings> {
         if let Some(d) = days {
             if !(1..=365).contains(&d) {
                 return Err(DbError::Validation(
                     "log_retention_days must be between 1 and 365".to_string(),
+                ));
+            }
+        }
+        if let Some(ad) = audit_days {
+            if !(1..=3650).contains(&ad) {
+                return Err(DbError::Validation(
+                    "audit_retention_days must be between 1 and 3650".to_string(),
                 ));
             }
         }
@@ -513,6 +545,14 @@ impl Database {
                     "INSERT INTO settings (key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     params![SETTING_LOG_RETENTION_DAYS, d.to_string()],
+                )?;
+            }
+
+            if let Some(ad) = audit_days {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SETTING_AUDIT_RETENTION_DAYS, ad.to_string()],
                 )?;
             }
 
@@ -533,12 +573,41 @@ impl Database {
     }
 
     pub async fn update_log_retention_days(&self, days: i64) -> DbResult<AppSettings> {
-        self.update_settings(Some(days), None).await
+        self.update_settings(Some(days), None, None).await
     }
 
-    // ========================================================================
-    // CRUD: Processes
-    // ========================================================================
+    pub async fn backup_to_file(&self, output_path: Option<PathBuf>) -> DbResult<(PathBuf, u64)> {
+        let dest = match output_path {
+            Some(p) => p,
+            None => {
+                let ts = Utc::now().format("%Y%m%d-%H%M%S");
+                PathBuf::from(DEFAULT_BACKUP_DIR).join(format!("winpm-backup-{ts}.db"))
+            }
+        };
+
+        let live_db_path = self.db_path.clone();
+
+        self.execute_blocking(move |conn| {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            if normalize_db_compare_path(&dest) == normalize_db_compare_path(&live_db_path) {
+                return Err(DbError::Validation(
+                    "Backup destination cannot overwrite the live database file".to_string(),
+                ));
+            }
+            if dest.exists() {
+                fs::remove_file(&dest)?;
+            }
+            let dest_str = dest.to_string_lossy().into_owned();
+            conn.execute("VACUUM INTO ?1", params![dest_str])?;
+            let size_bytes = fs::metadata(&dest)?.len();
+            Ok((dest, size_bytes))
+        })
+        .await
+    }
 
     fn map_process_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProcessConfig> {
         let args_raw: String = row.get("args")?;
@@ -789,10 +858,6 @@ impl Database {
         .await
     }
 
-    // ========================================================================
-    // CRUD: Runtimes (NVM / Python / Custom Interpreters)
-    // ========================================================================
-
     pub async fn create_runtime(&self, input: NewRuntime) -> DbResult<Runtime> {
         self.execute_blocking(move |conn| {
             conn.execute(
@@ -893,10 +958,6 @@ impl Database {
         })
         .await
     }
-
-    // ========================================================================
-    // CRUD: Users
-    // ========================================================================
 
     fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         let role_str: String = row.get("role")?;
@@ -1046,10 +1107,6 @@ impl Database {
         })
         .await
     }
-
-    // ========================================================================
-    // CRUD: Audit Logs
-    // ========================================================================
 
     pub async fn record_audit_log(
         &self,

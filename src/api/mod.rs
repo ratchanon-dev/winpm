@@ -9,7 +9,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         FromRequestParts, Path as AxumPath, Query, RawQuery, State,
     },
-    http::{header, request::Parts, HeaderMap, StatusCode, Uri},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
@@ -20,13 +20,14 @@ use rand_core::{OsRng, RngCore};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::auth::{PassVerifier, MAX_PASS_SESSION_SECS};
 use crate::db::{
     AppSettings, AuditLog, Database, DbError, NewProcessConfig, NewRuntime, Role, Runtime, User,
+    DEFAULT_BACKUP_DIR,
 };
 use crate::migrate::{
     execute_pm2_migration, scan_pm2, ConflictStrategy, Pm2MigrateParams, Pm2MigrateResponse,
@@ -39,10 +40,6 @@ const JWT_SECRET_PATH: &str = r"C:\ProgramData\WinPM\jwt.secret";
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 struct EmbeddedAssets;
-
-// ============================================================================
-// Shared Application State
-// ============================================================================
 
 #[derive(Clone)]
 pub struct AppState {
@@ -89,10 +86,6 @@ fn load_or_create_jwt_secret() -> Vec<u8> {
 
     random_bytes
 }
-
-// ============================================================================
-// Unified API Error Handling
-// ============================================================================
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -202,10 +195,6 @@ fn validate_retention_override(days: Option<i64>) -> ApiResult<()> {
     Ok(())
 }
 
-// ============================================================================
-// JWT Claims & Role Extractors / Middleware
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
@@ -240,8 +229,6 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-/// Extractor verifying JWT from `Authorization: Bearer <token>` OR `?token=<jwt>`
-/// (the query parameter fallback enables browser `WebSocket` and direct log file downloads).
 #[derive(Debug, Clone)]
 pub struct AuthUser(pub Claims);
 
@@ -280,28 +267,72 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-// ============================================================================
-// Router Construction
-// ============================================================================
+fn build_cors_layer() -> CorsLayer {
+    let base = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]);
+
+    if let Ok(raw_origins) = std::env::var("WINPM_CORS_ORIGINS") {
+        let trimmed = raw_origins.trim();
+        if trimmed == "*" {
+            return base.allow_origin(tower_http::cors::Any);
+        }
+        let parsed: Vec<HeaderValue> = trimmed
+            .split(',')
+            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return base.allow_origin(parsed);
+        }
+    }
+
+    base.allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, parts: &Parts| {
+        let Ok(origin_str) = origin.to_str() else {
+            return false;
+        };
+        if let Some(host) = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+            let expected_http = format!("http://{host}");
+            let expected_https = format!("https://{host}");
+            if origin_str.eq_ignore_ascii_case(&expected_http)
+                || origin_str.eq_ignore_ascii_case(&expected_https)
+            {
+                return true;
+            }
+        }
+        origin_str.eq_ignore_ascii_case("http://localhost")
+            || origin_str.eq_ignore_ascii_case("https://localhost")
+            || origin_str.eq_ignore_ascii_case("http://127.0.0.1")
+            || origin_str.eq_ignore_ascii_case("https://127.0.0.1")
+            || origin_str.starts_with("http://localhost:")
+            || origin_str.starts_with("http://127.0.0.1:")
+            || origin_str.starts_with("https://localhost:")
+            || origin_str.starts_with("https://127.0.0.1:")
+    }))
+}
 
 pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = build_cors_layer();
 
     let api_routes = Router::new()
-        // Auth
+
         .route("/auth/config", get(auth_config_handler))
         .route("/login", post(login_handler))
         .route("/login/pass", post(login_pass_handler))
         .route("/me", get(me_handler))
-        // Global Settings (Log Retention)
+
         .route(
             "/settings",
             get(get_settings_handler).put(update_settings_handler),
         )
-        // Processes
+        .route("/backup", post(backup_db_handler))
+        .route("/backup/download", get(download_backup_db_handler))
+
         .route(
             "/processes",
             get(list_processes_handler).post(create_process_handler),
@@ -328,26 +359,26 @@ pub fn build_router(state: AppState) -> Router {
             "/processes/:id/logs/stream",
             get(process_logs_stream_handler),
         )
-        // Runtimes & NVM Discovery
+
         .route(
             "/runtimes",
             get(list_runtimes_handler).post(create_runtime_handler),
         )
         .route("/runtimes/:id", delete(delete_runtime_handler))
         .route("/runtimes/scan-nvm", post(scan_nvm_handler))
-        // Ecosystem Import / Export
+
         .route("/ecosystem/export", get(export_ecosystem_handler))
         .route("/ecosystem/import", post(import_ecosystem_handler))
-        // One-Click PM2 Auto-Migration
+
         .route("/migrate/pm2/scan", get(scan_pm2_handler))
         .route("/migrate/pm2", post(migrate_pm2_handler))
-        // Users (Admin only)
+
         .route("/users", get(list_users_handler).post(create_user_handler))
         .route(
             "/users/:id",
             put(update_user_handler).delete(delete_user_handler),
         )
-        // Audit Logs
+
         .route("/audit-logs", get(list_audit_logs_handler));
 
     Router::new()
@@ -357,10 +388,6 @@ pub fn build_router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
-
-// ============================================================================
-// Embedded Dashboard Asset Handler (`rust-embed`)
-// ============================================================================
 
 async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
     let raw_path = uri.path().trim_start_matches('/');
@@ -393,10 +420,6 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
 
     (StatusCode::NOT_FOUND, "404 Not Found").into_response()
 }
-
-// ============================================================================
-// 1. Auth & Global Settings Endpoints
-// ============================================================================
 
 #[derive(Debug, Serialize)]
 pub struct AuthConfigResponse {
@@ -565,6 +588,7 @@ async fn get_settings_handler(
 #[derive(Debug, Deserialize)]
 pub struct UpdateSettingsRequest {
     pub log_retention_days: Option<i64>,
+    pub audit_retention_days: Option<i64>,
     pub pass_auth_enabled: Option<bool>,
 }
 
@@ -575,9 +599,12 @@ async fn update_settings_handler(
 ) -> ApiResult<Json<Value>> {
     claims.require_admin()?;
 
-    if req.log_retention_days.is_none() && req.pass_auth_enabled.is_none() {
+    if req.log_retention_days.is_none()
+        && req.audit_retention_days.is_none()
+        && req.pass_auth_enabled.is_none()
+    {
         return Err(ApiError::bad_request(
-            "At least one setting (log_retention_days or pass_auth_enabled) must be provided",
+            "At least one setting (log_retention_days, audit_retention_days, or pass_auth_enabled) must be provided",
         ));
     }
 
@@ -589,13 +616,31 @@ async fn update_settings_handler(
         }
     }
 
+    if let Some(audit_days) = req.audit_retention_days {
+        if !(1..=3650).contains(&audit_days) {
+            return Err(ApiError::bad_request(
+                "audit_retention_days must be an integer between 1 and 3650",
+            ));
+        }
+    }
+
     let updated = state
         .db
-        .update_settings(req.log_retention_days, req.pass_auth_enabled)
+        .update_settings(
+            req.log_retention_days,
+            req.audit_retention_days,
+            req.pass_auth_enabled,
+        )
         .await?;
 
     let pruned_files = if req.log_retention_days.is_some() {
         state.pm.cleanup_expired_logs().await.unwrap_or(0)
+    } else {
+        0
+    };
+
+    let pruned_audits = if req.audit_retention_days.is_some() {
+        state.pm.cleanup_expired_audit_logs().await.unwrap_or(0)
     } else {
         0
     };
@@ -607,22 +652,140 @@ async fn update_settings_handler(
             "SETTINGS_UPDATE",
             None,
             Some(format!(
-                "Updated global settings: log_retention_days={}, pass_auth_enabled={} (pruned {} expired log files)",
-                updated.log_retention_days, updated.pass_auth_enabled, pruned_files
+                "Updated global settings: log_retention_days={}, audit_retention_days={}, pass_auth_enabled={} (pruned {} log files, {} audit entries)",
+                updated.log_retention_days, updated.audit_retention_days, updated.pass_auth_enabled, pruned_files, pruned_audits
             )),
         )
         .await;
 
     Ok(Json(json!({
         "log_retention_days": updated.log_retention_days,
+        "audit_retention_days": updated.audit_retention_days,
         "pass_auth_enabled": updated.pass_auth_enabled,
-        "pruned_files": pruned_files
+        "pruned_files": pruned_files,
+        "pruned_audits": pruned_audits
     })))
 }
 
-// ============================================================================
-// 2. Process & Daily Log Endpoints
-// ============================================================================
+#[derive(Debug, Default, Deserialize)]
+pub struct BackupDbRequest {
+    pub output_path: Option<String>,
+}
+
+async fn backup_db_handler(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    payload: Option<Json<BackupDbRequest>>,
+) -> ApiResult<Json<Value>> {
+    claims.require_admin()?;
+
+    let custom_path = match payload.and_then(|Json(req)| req.output_path) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("Backup file name must not be empty"));
+            }
+            if trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains(':')
+                || trimmed.contains("..")
+            {
+                return Err(ApiError::bad_request(
+                    "output_path must be a plain file name without directory traversal or path separators",
+                ));
+            }
+            let candidate = Path::new(trimmed);
+            let Some(file_name) = candidate.file_name() else {
+                return Err(ApiError::bad_request("Invalid backup file name"));
+            };
+            if Path::new(file_name) != candidate
+                || file_name.is_empty()
+                || file_name == "."
+                || file_name == ".."
+            {
+                return Err(ApiError::bad_request("Invalid backup file name"));
+            }
+            let name_str = file_name
+                .to_str()
+                .ok_or_else(|| ApiError::bad_request("Invalid UTF-8 in backup file name"))?;
+            if name_str.chars().any(|c| {
+                matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+            }) {
+                return Err(ApiError::bad_request(
+                    "Backup file name contains invalid characters",
+                ));
+            }
+            Some(PathBuf::from(DEFAULT_BACKUP_DIR).join(file_name))
+        }
+        None => None,
+    };
+
+    let (dest, size_bytes) = state.db.backup_to_file(custom_path).await?;
+    let dest_str = dest.to_string_lossy().to_string();
+
+    let _ = state
+        .db
+        .record_audit_log(
+            &claims.sub,
+            "DB_BACKUP",
+            None,
+            Some(format!(
+                "Created online SQLite backup '{}' ({} bytes)",
+                dest_str, size_bytes
+            )),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "path": dest_str,
+        "size_bytes": size_bytes
+    })))
+}
+
+async fn download_backup_db_handler(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> ApiResult<Response> {
+    claims.require_admin()?;
+
+    let (dest, size_bytes) = state.db.backup_to_file(None).await?;
+    let filename = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "winpm-backup.db".to_string());
+
+    let bytes = tokio::fs::read(&dest)
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed reading backup file: {e}")))?;
+
+    let _ = state
+        .db
+        .record_audit_log(
+            &claims.sub,
+            "DB_BACKUP_DOWNLOAD",
+            None,
+            Some(format!(
+                "Downloaded online SQLite backup '{}' ({} bytes)",
+                dest.display(),
+                size_bytes
+            )),
+        )
+        .await;
+
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ProcessCreatePayload {
@@ -944,10 +1107,6 @@ fn map_pm_error(err: anyhow::Error) -> ApiError {
     }
 }
 
-// ============================================================================
-// 3. Runtime & NVM Scanner Endpoints
-// ============================================================================
-
 async fn list_runtimes_handler(
     State(state): State<AppState>,
     AuthUser(_claims): AuthUser,
@@ -1217,10 +1376,6 @@ fn infer_node_runtime_name(dir: &Path, fallback: &str) -> String {
     format!("node-{fallback}")
 }
 
-// ============================================================================
-// 4. Ecosystem JSON Import / Export (WinPM + PM2 `ecosystem.config.json`)
-// ============================================================================
-
 #[derive(Debug, Serialize)]
 pub struct EcosystemExport {
     pub version: &'static str,
@@ -1481,12 +1636,6 @@ async fn import_ecosystem_handler(
     })))
 }
 
-// ============================================================================
-// 5. One-Click PM2 Auto-Migration Endpoints
-// ============================================================================
-
-/// Parses repeated `?custom_pm2_homes=D:\Path1&custom_pm2_homes=D:\Path2`,
-/// comma/semicolon-separated values, or `?pm2_home=...` from the raw query string.
 fn parse_custom_pm2_homes_from_raw_query(raw_query: Option<&str>) -> Vec<String> {
     let Some(query) = raw_query else {
         return Vec::new();
@@ -1508,7 +1657,7 @@ fn parse_custom_pm2_homes_from_raw_query(raw_query: Option<&str>) -> Vec<String>
             || key == "pm2_homes"
         {
             let decoded_val = percent_decode_query_component(v);
-            // Split on `;` (Windows path separator) or `,`
+
             for part in decoded_val.split([';', ',']) {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
@@ -1625,10 +1774,6 @@ async fn migrate_pm2_handler(
 
     Ok(Json(response))
 }
-
-// ============================================================================
-// 6. User Management (Admin Only) & Audit Logs
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub struct CreateUserRequest {

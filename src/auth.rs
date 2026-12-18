@@ -11,6 +11,7 @@ use crate::db::Role;
 pub const PASS_PUBLIC_KEY_PATH: &str = r"C:\ProgramData\WinPM\pass_public.pem";
 pub const PASS_PUBLIC_KEY_ENV: &str = "WINPM_PASS_PUBLIC_KEY";
 pub const PASS_ISSUER: &str = "winpm-central-auth";
+pub const ALLOWED_PASS_DOMAIN: &str = "@fellowlis.com";
 pub const PASS_EXP_LEEWAY_SECS: u64 = 120;
 pub const MAX_PASS_SESSION_SECS: usize = 9 * 3600;
 
@@ -143,9 +144,13 @@ impl PassVerifier {
             ));
         }
 
-        let email = claims.sub.trim().to_string();
-        if email.is_empty() {
-            return Err("Access Pass token 'sub' claim must not be empty".to_string());
+        let email = claims.sub.trim().to_ascii_lowercase();
+        if !is_valid_fellowlis_email(&email) {
+            return Err(format!(
+                "Access Pass subject '{}' must be a valid {} email address",
+                claims.sub.trim(),
+                ALLOWED_PASS_DOMAIN
+            ));
         }
 
         let role = Role::from_str(claims.role.trim()).map_err(|_| {
@@ -161,6 +166,15 @@ impl PassVerifier {
             exp: claims.exp,
         })
     }
+}
+
+fn is_valid_fellowlis_email(email: &str) -> bool {
+    let Some(local_part) = email.strip_suffix(ALLOWED_PASS_DOMAIN) else {
+        return false;
+    };
+    !local_part.is_empty()
+        && !local_part.contains('@')
+        && !local_part.chars().any(char::is_whitespace)
 }
 
 fn normalize_pem(raw: &str) -> String {

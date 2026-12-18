@@ -6,7 +6,6 @@ description = "Windows-native centralized process manager running in Session 0 w
 authors = ["WinPM Team"]
 
 [dependencies]
-# Async Runtime & Web Server
 tokio = { version = "1.41", features = ["full"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 tower = "0.5"
@@ -14,7 +13,6 @@ tower-http = { version = "0.6", features = ["cors", "fs", "trace", "auth"] }
 rust-embed = "8.5"
 mime_guess = "2.0"
 
-# Windows Native APIs & Service Management
 windows-service = "0.7"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -24,17 +22,14 @@ windows = { version = "0.58", features = [
     "Win32_System_Console",
 ] }
 
-# Process Telemetry & Persistence
 sysinfo = "0.32"
 rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
 
-# Auth & Cryptography
 argon2 = { version = "0.5", features = ["std"] }
 password-hash = { version = "0.5", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["std"] }
 jsonwebtoken = "9.3"
 
-# CLI, Serialization & Utilities
 clap = { version = "4.5", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }

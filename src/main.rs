@@ -7,6 +7,7 @@ mod service;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,49 +38,45 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Register and start WinPM as an Auto-Start Windows Service (LocalSystem / Session 0)
+
     Install {
-        /// TCP port for the embedded Web Dashboard & REST/WS API
+
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 
-    /// Stop and remove the WinPM Windows Service
     Uninstall,
 
-    /// Run WinPM directly in the foreground console for interactive testing
     Run {
-        /// TCP port for the embedded Web Dashboard & REST/WS API
+
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 
-    /// Internal entry point invoked by the Windows Service Control Manager (SCM)
     Service {
-        /// TCP port for the embedded Web Dashboard & REST/WS API
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 
-    /// Auto-discover Windows PM2 dump.pm2 configurations and migrate them into WinPM
+    BackupDb {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     MigratePm2 {
-        /// Additional custom PM2_HOME directory path(s) to scan (repeatable)
+
         #[arg(long = "pm2-home")]
         pm2_homes: Vec<String>,
 
-        /// Execute `pm2 kill` for each migrated PM2_HOME folder to stop old PM2 daemons
         #[arg(long = "stop-old")]
         stop_old: bool,
 
-        /// Do not start migrated processes immediately (persist in WinPM SQLite only)
         #[arg(long = "no-start")]
         no_start: bool,
 
-        /// Overwrite existing WinPM processes when a name conflict occurs (default: skip)
         #[arg(long)]
         overwrite: bool,
 
-        /// Local WinPM API port to notify if a live WinPM server/service is already running
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
@@ -129,9 +126,38 @@ fn main() -> Result<()> {
             })?;
         }
 
+        Commands::BackupDb { output } => {
+            init_console_logging();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let (dest, size_bytes) = runtime.block_on(async move {
+                let db = Database::init_default()
+                    .context("Failed opening WinPM SQLite database")?;
+                let (dest, size) = db.backup_to_file(output).await?;
+                let _ = db
+                    .record_audit_log(
+                        "cli",
+                        "DB_BACKUP",
+                        None,
+                        Some(format!(
+                            "Created online SQLite backup at '{}' ({} bytes)",
+                            dest.display(),
+                            size
+                        )),
+                    )
+                    .await;
+                Ok::<_, anyhow::Error>((dest, size))
+            })?;
+            println!(
+                "SQLite backup created successfully: {} ({} bytes)",
+                dest.display(),
+                size_bytes
+            );
+        }
+
         Commands::Service { port } => {
-            // Note: service::dispatch_service configures non-ANSI file logging
-            // to `C:\ProgramData\WinPM\service.log` for Session 0 diagnostics.
+
             service::dispatch_service(port)?;
         }
 
@@ -167,9 +193,6 @@ fn run_cli_pm2_migration(
     println!(" WinPM — One-Click PM2 Auto-Migration");
     println!("============================================================");
 
-    // 1. If a live WinPM server/service is already listening on `localhost:{port}` and we can mint
-    //    a local Admin JWT from `C:\ProgramData\WinPM\jwt.secret`, execute directly via `POST /api/migrate/pm2`
-    //    so the live `ProcessManager` spawns Job Objects immediately in-memory without restarting existing apps.
     if let Some(live_resp) = try_migrate_via_running_api(
         port,
         &pm2_homes,
@@ -181,7 +204,6 @@ fn run_cli_pm2_migration(
         return Ok(());
     }
 
-    // 2. Offline / unattended SQLite migration (when WinPM service is not yet started or port differs)
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("winpm-migrate")
@@ -202,7 +224,6 @@ fn run_cli_pm2_migration(
         execute_pm2_migration(&db, None, "cli", params).await
     })?;
 
-    // If the WinPM Windows Service is installed, start/reload it when `start_immediately` is true
     let service_note = match service::reload_or_start_service_if_installed(start_immediately) {
         Ok(Some(msg)) => Some(msg),
         Ok(None) => {
@@ -222,8 +243,6 @@ fn run_cli_pm2_migration(
     Ok(())
 }
 
-/// Attempts to invoke `POST http://127.0.0.1:{port}/api/migrate/pm2` using a locally signed short-lived
-/// Admin JWT if WinPM is currently listening on `port`. Returns `None` if WinPM is not running or unreachable.
 fn try_migrate_via_running_api(
     port: u16,
     custom_pm2_homes: &[String],
@@ -285,7 +304,6 @@ fn try_migrate_via_running_api(
         return None;
     }
 
-    // Handle standard Content-Length or chunked transfer encoding cleanly
     let is_chunked = headers_part
         .lines()
         .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
